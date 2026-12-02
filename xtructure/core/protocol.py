@@ -372,7 +372,7 @@ class Xtructurable:
         """Loads an instance from a .npz file."""
         from xtructure.io import load
 
-        loaded_instance = load(path)
+        loaded_instance = load(path, cls=cls)
         if not isinstance(loaded_instance, cls):
             raise TypeError(
                 f"Loaded instance is of type {type(loaded_instance).__name__}, "

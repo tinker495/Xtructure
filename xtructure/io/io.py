@@ -2,7 +2,7 @@
 
 import importlib
 import os
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple, Type
 
 import jax.numpy as jnp
 import numpy as np
@@ -118,12 +118,14 @@ def _unflatten_data_for_load(cls: type, data: Dict[str, Any]) -> Xtructurable:
     return build_instance_from_leaf_values(cls, leaf_values)
 
 
-def load(path: str) -> Xtructurable:
+def load(path: str, cls: Optional[Type[Xtructurable]] = None) -> Xtructurable:
     """
     Loads an xtructure dataclass instance from a .npz file.
 
-    This function reads the .npz file, reconstructs the dataclass type from
-    metadata, and populates a new instance with the saved data.
+    When ``cls`` is supplied (for example via ``MyType.load(path)``), validates that
+    the recorded class metadata matches ``cls`` and reconstructs directly with ``cls``
+    so locally-defined or dynamically-created Xtructurable subclasses do not require
+    module-level import resolution.
     """
     with np.load(path, allow_pickle=False) as data:
         if METADATA_MODULE_KEY not in data or METADATA_CLASS_NAME_KEY not in data:
@@ -132,13 +134,23 @@ def load(path: str) -> Xtructurable:
         module_name = str(data[METADATA_MODULE_KEY])
         class_name = str(data[METADATA_CLASS_NAME_KEY])
 
-        try:
-            module = importlib.import_module(module_name)
-            cls = getattr(module, class_name)
-        except (ImportError, AttributeError) as e:
-            raise ImportError(
-                f"Could not find class '{class_name}' in module '{module_name}'. "
-                f"Ensure the class definition is available. Original error: {e}"
-            )
+        if cls is not None:
+            if not (isinstance(cls, type) and issubclass(cls, Xtructurable)):
+                raise TypeError(f"Expected an Xtructurable subclass, got {cls!r}.")
+            if cls.__module__ != module_name or cls.__name__ != class_name:
+                raise TypeError(
+                    f"Loaded instance metadata is for '{module_name}.{class_name}', "
+                    f"but expected '{cls.__module__}.{cls.__name__}'."
+                )
+            target_cls: type = cls
+        else:
+            try:
+                module = importlib.import_module(module_name)
+                target_cls = getattr(module, class_name)
+            except (ImportError, AttributeError) as e:
+                raise ImportError(
+                    f"Could not find class '{class_name}' in module '{module_name}'. "
+                    f"Ensure the class definition is available. Original error: {e}"
+                ) from e
 
-        return _unflatten_data_for_load(cls, data)
+        return _unflatten_data_for_load(target_cls, data)
