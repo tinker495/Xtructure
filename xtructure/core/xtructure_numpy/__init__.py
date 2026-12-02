@@ -41,6 +41,22 @@ def _supports_keyword(func: Any, name: str) -> bool:
     )
 
 
+def _with_out_sharding(
+    func_name: str,
+    jnp_func: Any,
+    kwargs: dict[str, Any],
+    out_sharding: Any,
+) -> dict[str, Any]:
+    if out_sharding is None:
+        return kwargs
+    if not _supports_keyword(jnp_func, "out_sharding"):
+        raise TypeError(
+            f"{func_name} out_sharding requires a JAX version whose jnp.{func_name} "
+            "supports out_sharding."
+        )
+    return {**kwargs, "out_sharding": out_sharding}
+
+
 def _like_kwargs(
     func_name: str,
     jnp_func: Any,
@@ -50,16 +66,12 @@ def _like_kwargs(
     device: Any,
     out_sharding: Any,
 ) -> dict[str, Any]:
-    kwargs = {"dtype": dtype, "shape": shape, "device": device}
-    if out_sharding is None:
-        return kwargs
-    if not _supports_keyword(jnp_func, "out_sharding"):
-        raise TypeError(
-            f"{func_name} out_sharding requires a JAX version whose jnp.{func_name} "
-            "supports out_sharding."
-        )
-    kwargs["out_sharding"] = out_sharding
-    return kwargs
+    return _with_out_sharding(
+        func_name,
+        jnp_func,
+        {"dtype": dtype, "shape": shape, "device": device},
+        out_sharding,
+    )
 
 
 def concat(arrays, /, *, axis: int | None = 0):
@@ -299,6 +311,8 @@ def take(
     unique_indices: bool = False,
     indices_are_sorted: bool = False,
     fill_value=None,
+    *,
+    out_sharding: None = None,
 ) -> _XtructureT:
     ...
 
@@ -313,6 +327,8 @@ def take(
     unique_indices: bool = False,
     indices_are_sorted: bool = False,
     fill_value=None,
+    *,
+    out_sharding: Any = None,
 ) -> jax.Array:
     ...
 
@@ -326,9 +342,11 @@ def take(
     unique_indices: bool = False,
     indices_are_sorted: bool = False,
     fill_value=None,
+    *,
+    out_sharding=None,
 ) -> _XtructureT | jax.Array:
     if isinstance(a, Xtructurable):
-        _reject_dataclass_kwargs("take", out=out)
+        _reject_dataclass_kwargs("take", out=out, out_sharding=out_sharding)
         return a._map_data(
             lambda x: jnp.take(
                 x,
@@ -340,16 +358,20 @@ def take(
                 fill_value=fill_value,
             )
         )
-    return jnp.take(
-        a,
-        indices,
-        axis=axis,
-        out=out,
-        mode=mode,
-        unique_indices=unique_indices,
-        indices_are_sorted=indices_are_sorted,
-        fill_value=fill_value,
+    kwargs = _with_out_sharding(
+        "take",
+        jnp.take,
+        {
+            "axis": axis,
+            "out": out,
+            "mode": mode,
+            "unique_indices": unique_indices,
+            "indices_are_sorted": indices_are_sorted,
+            "fill_value": fill_value,
+        },
+        out_sharding,
     )
+    return jnp.take(a, indices, **kwargs)
 
 
 def take_along_axis(
@@ -360,10 +382,28 @@ def take_along_axis(
     fill_value=None,
     *,
     wrap_negative_indices: bool = True,
+    out_sharding=None,
 ):
-    kwargs = dict(mode=mode, fill_value=fill_value, wrap_negative_indices=wrap_negative_indices)
     if isinstance(arr, Xtructurable):
-        return _dc.take_along_axis(arr, indices, axis=axis, **kwargs)
+        _reject_dataclass_kwargs("take_along_axis", out_sharding=out_sharding)
+        return _dc.take_along_axis(
+            arr,
+            indices,
+            axis=axis,
+            mode=mode,
+            fill_value=fill_value,
+            wrap_negative_indices=wrap_negative_indices,
+        )
+    kwargs = _with_out_sharding(
+        "take_along_axis",
+        jnp.take_along_axis,
+        {
+            "mode": mode,
+            "fill_value": fill_value,
+            "wrap_negative_indices": wrap_negative_indices,
+        },
+        out_sharding,
+    )
     return jnp.take_along_axis(arr, indices, axis=axis, **kwargs)
 
 
