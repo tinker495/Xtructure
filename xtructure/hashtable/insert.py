@@ -245,7 +245,13 @@ def _hashtable_parallel_insert_internal(
         fingerprints.astype(jnp.uint32),
         unique_indices=True,
     )
-    new_bucket_fill_levels = table.bucket_fill_levels.at[index.index].add(successful)
+    # XLA may narrow scatter indices to int32. Use the dropped sentinel only
+    # when it is exactly representable and beyond every valid bucket row.
+    if table.bucket_fill_levels.size <= jnp.iinfo(jnp.int32).max:
+        bucket_rows = jnp.where(successful, index.index, SIZE_DTYPE(table.bucket_fill_levels.size))
+        new_bucket_fill_levels = table.bucket_fill_levels.at[bucket_rows].add(1, mode="drop")
+    else:
+        new_bucket_fill_levels = table.bucket_fill_levels.at[index.index].add(successful)
     new_size = table.size + jnp.sum(successful, dtype=SIZE_DTYPE)
 
     table = table.replace(
