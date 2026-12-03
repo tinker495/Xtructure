@@ -86,16 +86,29 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
             heap.key_store[current_node], heap.val_store[current_node], ky, vy
         )
         key_indices = jnp.stack((y, current_node, x)).astype(jnp.int32)
-        key_updates = jnp.where(
-            active, jnp.stack((ky, kc, kx), axis=0), heap.key_store[key_indices]
-        )
-        val_updates = xnp_where(
-            active, xnp_stack((vy, vc, vx), axis=0), heap.val_store[key_indices]
-        )
-        heap = heap.replace(
-            key_store=heap.key_store.at[key_indices].set(key_updates),
-            val_store=heap.val_store.at[key_indices].set(val_updates),
-        )
+        key_updates = jnp.stack((ky, kc, kx), axis=0)
+        val_updates = xnp_stack((vy, vc, vx), axis=0)
+        if heap.branch_size <= jnp.iinfo(jnp.int32).max:
+            # Drop stopped sifts instead of reading three rows to write them back.
+            write_rows = jnp.where(active, key_indices, heap.branch_size)
+            heap = heap.replace(
+                key_store=heap.key_store.at[write_rows].set(key_updates, mode="drop"),
+                val_store=jax.tree.map(
+                    lambda store, values: store.at[write_rows].set(values, mode="drop"),
+                    heap.val_store,
+                    val_updates,
+                ),
+            )
+        else:
+            # The out-of-bounds row does not fit the original signed index type.
+            heap = heap.replace(
+                key_store=heap.key_store.at[key_indices].set(
+                    jnp.where(active, key_updates, heap.key_store[key_indices])
+                ),
+                val_store=heap.val_store.at[key_indices].set(
+                    xnp_where(active, val_updates, heap.val_store[key_indices])
+                ),
+            )
 
         nc = jnp.where(active, y, current_node)
         nl, nr = _lr(nc)
