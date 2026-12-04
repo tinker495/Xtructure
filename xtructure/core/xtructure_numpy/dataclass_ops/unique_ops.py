@@ -231,19 +231,17 @@ def _unique_mask_from_uint32_rows(
     run_start = jnp.concatenate([jnp.array([True]), is_diff])
 
     if filled_mask is not None:
-        # Inactive rows map to the maximum unsigned hash tuple and sort into the
-        # final hash run; selecting first_valid_last keeps them from suppressing
-        # a live all-ones hash group with +inf or NaN key.
+        # Only the all-ones hash tuple can mix live rows with padding. Elect its
+        # first live row even when +inf or NaN priorities place it after padding.
         is_valid_sorted = filled_mask[perm]
         iota = jnp.arange(batch_len, dtype=jnp.int32)
-        last_run_start = jnp.max(jnp.where(run_start, iota, 0))
-        in_last_run = iota >= last_run_start
-        first_valid_last = jnp.min(jnp.where(in_last_run & is_valid_sorted, iota, batch_len))
-        mask_sorted = jnp.where(
-            in_last_run,
-            iota == first_valid_last,
-            jnp.logical_and(run_start, is_valid_sorted),
-        )
+        hash_dtype = sorted_hashes[0].dtype
+        sentinel = jnp.array(jnp.iinfo(hash_dtype).max, dtype=hash_dtype)
+        sentinel_run = sorted_hashes[0] == sentinel
+        for column in sorted_hashes[1:]:
+            sentinel_run &= column == sentinel
+        first_live_sentinel = jnp.min(jnp.where(sentinel_run & is_valid_sorted, iota, batch_len))
+        mask_sorted = jnp.where(sentinel_run, iota == first_live_sentinel, run_start)
     else:
         mask_sorted = run_start
 
