@@ -133,8 +133,23 @@ def _bgpq_insert_heapify_internal(
         row_key = heap.key_store[last_node]
         row_val = heap.val_store[last_node]
         head, hvalues, _, _ = merge_sort_split(row_key, row_val, keys, values)
-        new_key_store = heap.key_store.at[last_node].set(jnp.where(active_insert, head, row_key))
-        new_val_store = heap.val_store.at[last_node].set(xnp_where(active_insert, hvalues, row_val))
+        # Keep an inactive destination out of the scatter instead of selecting
+        # the entire old row as its own replacement.
+        if heap.branch_size <= jnp.iinfo(jnp.int32).max:
+            write_row = jnp.where(active_insert, last_node, SIZE_DTYPE(heap.branch_size))
+            new_key_store = heap.key_store.at[write_row].set(head, mode="drop")
+            new_val_store = jax.tree.map(
+                lambda store, values: store.at[write_row].set(values, mode="drop"),
+                heap.val_store,
+                hvalues,
+            )
+        else:
+            new_key_store = heap.key_store.at[last_node].set(
+                jnp.where(active_insert, head, row_key)
+            )
+            new_val_store = heap.val_store.at[last_node].set(
+                xnp_where(active_insert, hvalues, row_val)
+            )
         return heap.replace(key_store=new_key_store, val_store=new_val_store)
 
     # last_node < branch_size always holds: is_full picks an argmax leaf
