@@ -228,20 +228,6 @@ def from_uint8(
     if active_bits == 8:
         return packed_bytes[:num_target_elements].reshape(target_shape)
 
-    if active_bits in (2, 4):
-        values_per_byte = 8 // active_bits
-        mask = jnp.uint8((1 << active_bits) - 1)
-
-        def unpack_byte(b):
-            vals = []
-            for i in range(values_per_byte):
-                vals.append((b >> jnp.uint8(i * active_bits)) & mask)
-            return jnp.array(vals, dtype=jnp.uint8)
-
-        groups = jax.vmap(unpack_byte)(packed_bytes)
-        all_values = groups.reshape((-1,))
-        return all_values[:num_target_elements].reshape(target_shape)
-
     L = int(np.lcm(active_bits, 8))
     num_values_per_block = L // active_bits
     num_bytes_per_block = L // 8
@@ -252,6 +238,18 @@ def from_uint8(
     if total_bytes != packed_bytes.size:
         packed_bytes = jnp.pad(packed_bytes, (0, total_bytes - packed_bytes.size), mode="constant")
     grouped = packed_bytes.reshape((-1, num_bytes_per_block))
+
+    if active_bits < 8:
+        # Decode one output lane directly from the one or two bytes it intersects.
+        starts = np.arange(num_values_per_block) * active_bits
+        byte_indices = starts // 8
+        shifts = jnp.asarray(starts % 8, dtype=jnp.uint8)
+        values = grouped[:, byte_indices] >> shifts
+        if 8 % active_bits:
+            next_indices = np.minimum(byte_indices + 1, num_bytes_per_block - 1)
+            values |= grouped[:, next_indices] << (jnp.uint8(8) - shifts)
+        values &= jnp.uint8((1 << active_bits) - 1)
+        return values.reshape((-1,))[:num_target_elements].reshape(target_shape)
 
     if L <= 32:
 
