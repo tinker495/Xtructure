@@ -1,0 +1,5 @@
+[environment]
+python-version = "3.12"
+
+[src]
+include = ["xtructure", "xtructure_benchmarks"]
