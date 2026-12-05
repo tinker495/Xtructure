@@ -340,8 +340,7 @@ class Xtructurable:
     hash_with_uint32ed = _h_with_uint32ed
 
     # Array equality intentionally differs from object.__eq__'s bool annotation.
-    # pyrefly: ignore [bad-override]
-    def __eq__(self, other: Any) -> jax.Array | NotImplementedType:
+    def __eq__(self, other: Any) -> jax.Array | NotImplementedType:  # ty: ignore[incompatible-method-override]
         self.layout
         if not isinstance(other, self.__class__):
             return NotImplemented
@@ -351,8 +350,7 @@ class Xtructurable:
         return jax.tree_util.tree_reduce(jnp.logical_and, tree_equal)
 
     # Array inequality intentionally differs from object.__ne__'s bool annotation.
-    # pyrefly: ignore [bad-override]
-    def __ne__(self, other: Any) -> jax.Array | NotImplementedType:
+    def __ne__(self, other: Any) -> jax.Array | NotImplementedType:  # ty: ignore[incompatible-method-override]
         self.layout
         if not isinstance(other, self.__class__):
             return NotImplemented

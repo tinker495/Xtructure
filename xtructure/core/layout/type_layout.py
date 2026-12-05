@@ -26,6 +26,7 @@ from .bitpack import (
 )
 from .types import (
     AdapterFieldPlan,
+    AdapterRandomKind,
     FieldLayout,
     LeafLayout,
     PackedFieldLayout,
@@ -105,8 +106,8 @@ def _build_leaves(
     for field in fields:
         path = prefix + (field.name,)
         field_parent_shape = parent_intrinsic_shape + field.intrinsic_shape
-        if field.is_nested:
-            nested_layout = get_type_layout(field.nested_type)  # type: ignore[arg-type]
+        if field.nested_type is not None:
+            nested_layout = get_type_layout(field.nested_type)
             leaves.extend(
                 _build_leaves(
                     nested_layout.fields,
@@ -146,7 +147,7 @@ def _build_leaves(
     return tuple(leaves)
 
 
-def _random_facts(dtype) -> tuple[str, object | None, bool, object | None]:
+def _random_facts(dtype) -> tuple[AdapterRandomKind, object | None, bool, object | None]:
     dtype_obj = jnp.dtype(dtype)
     kind = dtype_kind(dtype_obj)
     if kind is DTypeKind.BOOL:
@@ -200,7 +201,7 @@ def _build_adapter_field_plan(
         fill_value=field.fill_value,
         fill_value_factory=field.fill_value_factory,
         validator=field.validator,
-        random_kind=random_kind,  # type: ignore[arg-type]
+        random_kind=random_kind,
         random_bits_dtype=random_bits_dtype,
         random_view_as_signed=random_view_as_signed,
         random_gen_dtype=random_gen_dtype,
@@ -213,10 +214,10 @@ def _num_values(shape: tuple[int, ...]) -> int:
 
 
 def _build_packed_field_layout(field: FieldLayout) -> PackedFieldLayout | None:
-    if not field.is_packed:
+    if field.packed_bits is None or field.unpacked_intrinsic_shape is None:
         return None
-    packed_bits = int(field.packed_bits)  # type: ignore[arg-type]
-    unpacked_shape = tuple(field.unpacked_intrinsic_shape)  # type: ignore[arg-type]
+    packed_bits = int(field.packed_bits)
+    unpacked_shape = tuple(field.unpacked_intrinsic_shape)
     unpack_dtype = field.unpacked_dtype or default_unpack_dtype(packed_bits)
     value_count = _num_values(unpacked_shape)
     packed_byte_count = packed_num_bytes(value_count, packed_bits)
