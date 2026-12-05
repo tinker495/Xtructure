@@ -105,36 +105,34 @@ def _bgpq_insert_heapify_internal(
     worst_leaf = jnp.argmax(heap.key_store[:, -1]).astype(SIZE_DTYPE)
     last_node = jnp.where(is_full, worst_leaf, (heap.heap_size + 1).astype(SIZE_DTYPE))
 
-    def insert_heapify(var):
-        """Merge one interior row on the path to the destination."""
-        heap, keys, values, n = var
-        active = jnp.logical_and(active_insert, n < last_node)
-        row_key = heap.key_store[n]
-        row_val = heap.val_store[n]
-        head, hvalues, merged_keys, merged_values = merge_sort_split(row_key, row_val, keys, values)
-        heap = heap.replace(
-            key_store=heap.key_store.at[n].set(jnp.where(active, head, row_key)),
-            val_store=heap.val_store.at[n].set(xnp_where(active, hvalues, row_val)),
-        )
-        keys = jnp.where(active, merged_keys, keys)
-        values = xnp_where(active, merged_values, values)
-        return heap, keys, values, jnp.where(active, _next(n, last_node), n)
-
-    active_insert = active
-    # Root and destination are handled outside this loop. An inactive row has no path.
+    # Each iteration visits an interior ancestor of the destination. Removing
+    # the low path bits gives its one-based index; zero trips cover inactive rows.
     one_based = last_node + SIZE_DTYPE(1)
     depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(one_based)).astype(jnp.int32)
-    rounds = jnp.where(active_insert, jnp.maximum(depth - 1, 0), 0)
-    var = (heap, block_key, block_val, _next(SIZE_DTYPE(0), last_node))
-    heap, keys, values, _ = jax.lax.fori_loop(0, rounds, lambda _, v: insert_heapify(v), var)
+    rounds = jnp.where(active, jnp.maximum(depth - 1, 0), 0)
+
+    def insert_heapify(i, carry):
+        heap, keys, values = carry
+        shift = (depth - 1 - i).astype(SIZE_DTYPE)
+        node = (one_based >> shift) - SIZE_DTYPE(1)
+        head, hvalues, keys, values = merge_sort_split(
+            heap.key_store[node], heap.val_store[node], keys, values
+        )
+        heap = heap.replace(
+            key_store=heap.key_store.at[node].set(head),
+            val_store=heap.val_store.at[node].set(hvalues),
+        )
+        return heap, keys, values
+
+    heap, keys, values = jax.lax.fori_loop(0, rounds, insert_heapify, (heap, block_key, block_val))
 
     def _update_node(heap, keys, values):
         # Merge with existing content (handles both Inf for new nodes and values for eviction)
         row_key = heap.key_store[last_node]
         row_val = heap.val_store[last_node]
         head, hvalues, _, _ = merge_sort_split(row_key, row_val, keys, values)
-        new_key_store = heap.key_store.at[last_node].set(jnp.where(active_insert, head, row_key))
-        new_val_store = heap.val_store.at[last_node].set(xnp_where(active_insert, hvalues, row_val))
+        new_key_store = heap.key_store.at[last_node].set(jnp.where(active, head, row_key))
+        new_val_store = heap.val_store.at[last_node].set(xnp_where(active, hvalues, row_val))
         return heap.replace(key_store=new_key_store, val_store=new_val_store)
 
     # last_node < branch_size always holds: is_full picks an argmax leaf
@@ -144,7 +142,7 @@ def _bgpq_insert_heapify_internal(
     heap = _update_node(heap, keys, values)
 
     # Only increment size if we filled a NEW node (not full)
-    added = jnp.logical_and(active_insert, ~is_full)
+    added = jnp.logical_and(active, ~is_full)
     return heap, added
 
 
