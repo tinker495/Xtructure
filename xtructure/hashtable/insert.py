@@ -29,7 +29,7 @@ def _allocate_initial_bucket_slots(
     table: Any,
     index: BucketIdx,
     updatable: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Allocate every candidate that fits in its lookup-selected bucket.
 
     Parallel lookup leaves each missing value at the first free slot of a
@@ -39,10 +39,8 @@ def _allocate_initial_bucket_slots(
     rounds are exactly equivalent to assigning candidates their stable rank
     within the bucket in one sort.
 
-    Returns the ranked slots (batch order, SIZE_DTYPE — may exceed
-    bucket_size for overflowing candidates) and a scalar indicating whether
-    all active candidates fit. Callers route overflow batches to the
-    bucket-level probe allocator, which warm-starts from these slots.
+    Returns the ranked slots in batch order. Ranks beyond the bucket size
+    warm-start the bucket-level overflow allocator.
     """
     batch_size = index.index.shape[0]
     batch_idx = jnp.arange(batch_size, dtype=jnp.uint32)
@@ -64,12 +62,9 @@ def _allocate_initial_bucket_slots(
     safe_buckets = jnp.where(valid_sorted, sorted_buckets, jnp.uint32(table._capacity))
     first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
     ranked_slots = first_free + rank_in_bucket
-    fits_sorted = jnp.logical_or(~valid_sorted, ranked_slots < table.bucket_size)
-    all_fit = jnp.all(fits_sorted)
 
     slots = jnp.zeros((batch_size,), dtype=SIZE_DTYPE)
-    slots = slots.at[sorted_batch_idx].set(ranked_slots)
-    return slots, all_fit
+    return slots.at[sorted_batch_idx].set(ranked_slots)
 
 
 def _allocate_bucket_slots(
@@ -97,11 +92,13 @@ def _allocate_bucket_slots(
 
     pending = jnp.asarray(updatable, dtype=jnp.bool_)
     first_free = table.bucket_fill_levels[index.index].astype(SIZE_DTYPE)
-    rank_in_bucket = initial_slots - first_free
-    accepted = jnp.logical_and(
-        pending,
-        jnp.logical_and(initial_slots < bucket_size, rank_in_bucket <= max_probes),
-    )
+    fits = initial_slots < bucket_size
+    accepted = pending & fits
+    if table.max_probes < table.bucket_size - 1:
+        # An all-fitting batch has always committed regardless of the probe
+        # budget. Only spilling batches enforce the budget on initial ranks.
+        all_fit = jnp.all(~pending | fits)
+        accepted &= all_fit | (initial_slots - first_free <= max_probes)
     slots = jnp.where(accepted, initial_slots, index.slot_index.astype(SIZE_DTYPE))
     steps_to_next = jnp.maximum(SIZE_DTYPE(1), bucket_size - first_free)
     overflow = pending & ~accepted & (initial_slots >= bucket_size) & (steps_to_next <= max_probes)
@@ -219,15 +216,8 @@ def _hashtable_parallel_insert_internal(
     updatable: jax.Array,
     fingerprints: jax.Array,
 ) -> tuple[Any, BucketIdx]:
-    initial_slots, all_fit = _allocate_initial_bucket_slots(table, index, updatable)
-    index, pending = jax.lax.cond(
-        all_fit,
-        lambda: (
-            BucketIdx(index=index.index, slot_index=initial_slots.astype(SLOT_IDX_DTYPE)),
-            jnp.zeros_like(updatable, dtype=jnp.bool_),
-        ),
-        lambda: _allocate_bucket_slots(table, index, probe_steps, updatable, initial_slots),
-    )
+    initial_slots = _allocate_initial_bucket_slots(table, index, updatable)
+    index, pending = _allocate_bucket_slots(table, index, probe_steps, updatable, initial_slots)
 
     successful = jnp.logical_and(updatable, jnp.logical_not(pending))
     successful = jnp.logical_and(successful, index.slot_index < table.bucket_size)
