@@ -210,10 +210,12 @@ def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Xtructu
     rounds = _heapify_rounds(heap.branch_size)
     width = min(k, rounds + 1)
     last = heap.heap_size + jnp.cumsum(active, dtype=SIZE_DTYPE)
+    one_based = last + SIZE_DTYPE(1)
+    depths = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(one_based)).astype(jnp.int32)
     lane_where = jax.vmap(xnp_where)
 
     def sink(step, carry):
-        heap, keys, vals, node, sinking = carry
+        heap, keys, vals = carry
         start = jnp.clip(step - rounds, 0, k - width)
         lane = start + jnp.arange(width, dtype=start.dtype)
 
@@ -223,9 +225,15 @@ def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Xtructu
         def put(x, w):
             return jax.lax.dynamic_update_slice_in_dim(x, w, start, axis=0)
 
-        w_keys, w_node, w_sinking, w_last = map(window, (keys, node, sinking, last))
+        w_keys = window(keys)
         w_vals = jax.tree_util.tree_map(window, vals)
-        live = jnp.logical_and(w_sinking, lane <= step)
+        # Lane j starts at depth one on step j and advances one level each step.
+        # Its current row is the corresponding prefix of its destination path.
+        level = step - lane + 1
+        remaining = window(depths) - level
+        live = window(active) & (level > 0) & (remaining >= 0)
+        ancestor = (window(one_based) >> remaining.astype(SIZE_DTYPE)) - SIZE_DTYPE(1)
+        w_node = jnp.where(live, ancestor, SIZE_DTYPE(0))
         # Idle lanes merge an all-inf block, which takes the merge kernel's copy path.
         head_key, head_val, tail_key, tail_val = jax.vmap(merge_sort_split)(
             heap.key_store[w_node],
@@ -243,24 +251,18 @@ def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Xtructu
             key_store=scatter(heap.key_store, head_key),
             val_store=jax.tree_util.tree_map(scatter, heap.val_store, head_val),
         )
-        at_last = w_node == w_last
-        move = jnp.logical_and(live, ~at_last)
+        move = live & (remaining > 0)
         return (
             heap,
             put(keys, lane_where(move, tail_key, w_keys)),
             jax.tree_util.tree_map(put, vals, lane_where(move, tail_val, w_vals)),
-            put(node, jnp.where(move, _next(w_node, w_last), w_node)),
-            put(sinking, jnp.logical_and(w_sinking, ~jnp.logical_and(live, at_last))),
         )
 
     last_active = jnp.max(jnp.where(active, jnp.arange(k, dtype=jnp.int32), -1))
     # Active destinations increase with lane. The last active lane starts last
     # and travels deepest, one level per step starting at depth one.
-    last_1based = last[-1] + SIZE_DTYPE(1)
-    depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(last_1based)).astype(jnp.int32)
-    steps = jnp.where(last_active >= 0, last_active + depth, 0)
-    carry = (heap, keys, vals, _next(jnp.zeros((k,), SIZE_DTYPE), last), active)
-    heap = jax.lax.fori_loop(0, steps, sink, carry)[0]
+    steps = jnp.where(last_active >= 0, last_active + depths[-1], 0)
+    heap = jax.lax.fori_loop(0, steps, sink, (heap, keys, vals))[0]
     return heap.replace(heap_size=last[-1])
 
 
