@@ -318,8 +318,7 @@ def _resolve_parallel_jit(
         raise ValueError("filled must be a boolean vector aligned with inputs")
     if size == 0:
         idx, found = _empty_lookup_result(shape)
-        bucket = BucketIdx(index=idx.index, slot_index=jnp.zeros(shape, dtype=SLOT_IDX_DTYPE))
-        return idx, found, ResolvedHashSlots(idx.index, idx.index, idx.index, bucket, found)
+        return idx, found, ResolvedHashSlots.default(shape)
     slots = _resolve_slots(table, inputs, _resolve_probe(table, inputs, None), filled)
     flat = slots.bucket.index * SIZE_DTYPE(table.bucket_size) + slots.bucket.slot_index
     return HashIdx(index=jnp.where(filled, flat, SIZE_DTYPE(0))), slots.found, slots

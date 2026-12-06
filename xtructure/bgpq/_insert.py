@@ -174,6 +174,45 @@ def _bgpq_insert_jit(heap: Any, block_key: jax.Array, block_val: Xtructurable):
     return _bgpq_insert_sorted_jit(heap, block_key, block_val)
 
 
+@jax.jit
+def _bgpq_insert_sorted_masked_jit(
+    heap: Any, block_key: jax.Array, block_val: Xtructurable, mask: jax.Array
+):
+    """Compact active entries of a nondecreasing block to a sorted prefix and insert.
+
+    Uses a 0/1-trip ``fori_loop`` instead of ``lax.cond`` so empty masks skip both
+    compaction and heap work without triggering a full-store D2D copy on GPU.
+    """
+    n = heap.batch_size
+    if block_key.shape != (n,) or mask.shape != (n,):
+        raise ValueError(
+            f"Expected block_key and mask of shape ({n},), got {block_key.shape} and {mask.shape}."
+        )
+    key_dtype = heap.key_store.dtype
+    keys = jnp.asarray(block_key, dtype=key_dtype)
+    active = jnp.logical_and(jnp.asarray(mask, dtype=jnp.bool_), jnp.isfinite(keys))
+    has_any = jnp.any(active)
+
+    def _compact_and_insert(_, h):
+        dest = jnp.cumsum(active, dtype=jnp.int32) - 1
+        # Distinct out-of-range indices for dropped lanes keep `unique_indices=True` sound.
+        out_idx = jnp.where(active, dest, n + jnp.arange(n, dtype=jnp.int32))
+        packed_key = (
+            jnp.full((n,), jnp.inf, dtype=key_dtype)
+            .at[out_idx]
+            .set(keys, mode="drop", unique_indices=True)
+        )
+        default_val = type(block_val).default((n,))
+        packed_val = jax.tree_util.tree_map(
+            lambda d, v: d.at[out_idx].set(v, mode="drop", unique_indices=True),
+            default_val,
+            block_val,
+        )
+        return _bgpq_insert_sorted_jit(h, packed_key, packed_val)
+
+    return jax.lax.fori_loop(0, has_any.astype(jnp.int32), _compact_and_insert, heap)
+
+
 def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Xtructurable, n_rows):
     """Sorted rows ``[0, n_rows)`` inserted with every row's sink running concurrently.
 
@@ -304,5 +343,23 @@ def _bgpq_insert_rows_jit(
 ):
     if block_keys.shape[0] == 0:
         return heap
-    block_keys, block_vals = jax.vmap(sort_arrays)(block_keys, block_vals)
-    return _bgpq_insert_sorted_rows_jit(heap, block_keys, block_vals, n_rows)
+    n_rows = jnp.clip(n_rows, 0, block_keys.shape[0]).astype(jnp.int32)
+
+    # Match _bgpq_insert_sorted_rows_jit's up-front buffer promotion so the 0/1-trip
+    # fori_loop carry keeps identical dtypes even when block_keys is wider than key_store.
+    def promote(x, other):
+        return x.astype(jnp.promote_types(x.dtype, other.dtype))
+
+    block_keys = promote(block_keys, heap.key_store)
+    block_vals = jax.tree_util.tree_map(promote, block_vals, heap.val_store)
+    heap = heap.replace(
+        key_buffer=promote(heap.key_buffer, block_keys),
+        val_buffer=jax.tree_util.tree_map(promote, heap.val_buffer, block_vals),
+    )
+
+    def _sort_and_insert(_, h):
+        sorted_keys, sorted_vals = jax.vmap(sort_arrays)(block_keys, block_vals)
+        return _bgpq_insert_sorted_rows_jit(h, sorted_keys, sorted_vals, n_rows)
+
+    # 0/1-trip fori_loop skips vmap(sort_arrays) on empty calls without lax.cond store copy.
+    return jax.lax.fori_loop(0, (n_rows > 0).astype(jnp.int32), _sort_and_insert, heap)
