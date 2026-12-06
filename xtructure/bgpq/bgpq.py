@@ -25,6 +25,7 @@ from ._insert import (
     _bgpq_insert_jit,
     _bgpq_insert_rows_jit,
     _bgpq_insert_sorted_jit,
+    _bgpq_insert_sorted_masked_jit,
     _bgpq_insert_sorted_rows_jit,
     _bgpq_make_batched_jit,
     _bgpq_make_batched_like_jit,
@@ -119,6 +120,12 @@ class BGPQ:
             non_empty_branch.astype(target_dtype),
         )
 
+    @property
+    def min_key(self) -> jax.Array:
+        """Smallest key currently stored in the queue, or ``+inf`` when empty."""
+        # Root row stays sorted nondecreasing and <= key_buffer across insert/delete.
+        return self.key_store[0, 0]
+
     def merge_buffer(self, blockk: chex.Array, blockv: Xtructurable):
         """
         Merge buffer contents with block contents, handling overflow conditions.
@@ -181,6 +188,17 @@ class BGPQ:
     def insert_sorted(self, block_key: chex.Array, block_val: Xtructurable) -> "BGPQ":
         """Insert a stable, nondecreasing key/value block without sorting again."""
         return _bgpq_insert_sorted_jit(self, block_key, block_val)
+
+    def insert_sorted_masked(
+        self, block_key: chex.Array, block_val: Xtructurable, mask: chex.Array
+    ) -> "BGPQ":
+        """Insert entries where ``mask`` is True from an already-nondecreasing block.
+
+        Active finite entries must be nondecreasing (``+inf`` holes are ignored).
+        Packs active entries to a sorted prefix in O(batch_size) without a full sort
+        and skips compaction and heap mutation when no entries are active.
+        """
+        return _bgpq_insert_sorted_masked_jit(self, block_key, block_val, mask)
 
     def insert_rows(self, block_keys: chex.Array, block_vals: Xtructurable, n_rows) -> "BGPQ":
         """Insert rows ``block_keys[:n_rows]`` (shape ``[k, batch_size]``, ``n_rows <= k``).

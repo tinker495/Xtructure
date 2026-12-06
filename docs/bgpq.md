@@ -90,6 +90,12 @@ else:
 *   **`BGPQ.insert(heap, block_key, block_val)`**:
     *   Inserts a batch of keys and values. Inputs (`block_key`, `block_val`) *must* be pre-batched, typically using `BGPQ.make_batched()`.
     *   The function automatically counts the number of finite keys in `block_key` to determine how many items are being added.
+*   **`heap.insert_rows(block_keys, block_vals, n_rows)`**:
+    *   Inserts the first `n_rows` rows (`shape [k, batch_size]`), skipping row sorting and heap mutation when `n_rows == 0`.
+*   **`heap.insert_sorted_masked(block_key, block_val, mask)`**:
+    *   Inserts active (`mask=True`) finite entries from an already-nondecreasing block by compacting them to a sorted prefix in `O(batch_size)` without re-sorting, skipping compaction and heap work when no entry is active.
+*   **`heap.min_key`**:
+    *   `O(1)` property returning the smallest key currently in the queue, or `+inf` when empty.
 *   **`BGPQ.delete_mins(heap)`**:
     *   Returns the modified queue, a batch of `batch_size` smallest keys, and their corresponding values.
     *   **Important**: If the queue contains fewer than `batch_size` items, the returned `min_keys` and `min_values` arrays will be padded (keys with `jnp.inf`, values with their defaults). You **must** use a filter like `valid_mask = jnp.isfinite(min_keys)` to identify and use only the actual (non-padded) items returned.

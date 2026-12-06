@@ -1,6 +1,7 @@
 from typing import Annotated, NamedTuple
 
 import jax
+import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.field_descriptors import FieldDescriptor
@@ -51,3 +52,15 @@ class ResolvedHashSlots(NamedTuple):
     fingerprint: jax.Array
     bucket: BucketIdx
     found: jax.Array
+
+    @classmethod
+    def default(cls, shape: tuple[int, ...] = ()) -> "ResolvedHashSlots":
+        """Allocate an inactive placeholder matching the leaf shapes and dtypes of resolve_parallel."""
+        zero_size = jnp.zeros(shape, dtype=SIZE_DTYPE)
+        return cls(
+            initial_bucket=zero_size,
+            step=zero_size,
+            fingerprint=jnp.zeros(shape, dtype=jnp.uint32),
+            bucket=BucketIdx(index=zero_size, slot_index=jnp.zeros(shape, dtype=SLOT_IDX_DTYPE)),
+            found=jnp.zeros(shape, dtype=jnp.bool_),
+        )
