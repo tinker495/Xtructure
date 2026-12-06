@@ -6,7 +6,7 @@ import sys
 
 import jax
 from absl import logging
-from typing_extensions import dataclass_transform  # pytype: disable=not-supported-yet
+from typing_extensions import dataclass_transform
 
 FrozenInstanceError = dataclasses.FrozenInstanceError
 _RESERVED_DCLS_FIELD_NAMES = frozenset(("replace",))
@@ -70,7 +70,6 @@ def base_dataclass(
         version = sys.version_info
         if version.major == 3 and version.minor >= 10:
             version_dependent_args = {"kw_only": kw_only}
-        # pytype: disable=wrong-keyword-args
         dcls = dataclasses.dataclass(
             cls,
             init=init,
@@ -81,7 +80,6 @@ def base_dataclass(
             frozen=frozen,
             **version_dependent_args,
         )
-        # pytype: enable=wrong-keyword-args
 
         fields_names = set(f.name for f in dataclasses.fields(dcls))
         invalid_fields = fields_names.intersection(_RESERVED_DCLS_FIELD_NAMES)

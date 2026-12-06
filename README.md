@@ -28,7 +28,7 @@ full rationale, breakdown of supporting utilities, and a worked example.
 uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main" # recommended
 ```
 
-Linux installations include `jax[cuda]` and benchmark visualization dependencies by default (`jax[tpu]` remains available via `xtructure[tpu]`). For local development, run `uv sync --group dev`, then use `uv run pytest`.
+Linux installations include `jax[cuda]` and benchmark visualization dependencies by default (`jax[tpu]` remains available via `xtructure[tpu]`). For local development, run `uv sync --group dev`, then use `uv run pytest` for tests and `uv run ty check` for the library and benchmarks. For PRs targeting `main`, run `uv run python .github/scripts/check_types.py --base origin/main` to check for new errors.
 
 ## Documentation
 

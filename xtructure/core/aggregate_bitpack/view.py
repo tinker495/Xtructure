@@ -24,8 +24,8 @@ def build_unpacked_view_cls(root_cls: type) -> tuple[type, dict[type, type]]:
         view_name = f"{orig.__name__}Unpacked"
         annotations: dict[str, Any] = {}
         for field in root_aggregate.view_fields_for(orig):
-            if field.is_nested:
-                nested_view = _build_view_type(field.nested_type)  # type: ignore[arg-type]
+            if field.nested_type is not None:
+                nested_view = _build_view_type(field.nested_type)
                 annotations[field.name] = FieldDescriptor.scalar(dtype=nested_view)
             else:
                 annotations[field.name] = FieldDescriptor.tensor(

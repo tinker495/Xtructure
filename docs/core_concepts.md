@@ -129,8 +129,7 @@ class BetterSyntax(Xtructurable):
 
 ### Descriptor shorthand and Annotated syntax
 
-Use whichever option fits your tooling. Static analyzers (pyright, mypy, IDEs) often prefer the
-`typing.Annotated` form because it exposes the actual runtime type while retaining descriptor metadata.
+Use `typing.Annotated` to expose the array type to ty and IDEs while retaining descriptor metadata.
 
 ```python
 from typing import Annotated
@@ -139,7 +138,7 @@ from xtructure import FieldDescriptor, Xtructurable
 
 
 class ShorthandSyntax(Xtructurable):
-    # Field type appears to the type-checker as FieldDescriptor
+    # This descriptor call supplies runtime metadata.
     value: FieldDescriptor.tensor(dtype=jnp.float32, shape=(3,))
 
 
