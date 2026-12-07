@@ -46,7 +46,7 @@ def _compile_field_setter(
         value_var = "value_to_conditionally_set"
     else:
         raise ValueError(
-            "_compile_field_setter mode must be 'set' or 'set_as_condition', " f"got {mode!r}."
+            f"_compile_field_setter mode must be 'set' or 'set_as_condition', got {mode!r}."
         )
 
     field_names = tuple(plan.name for plan in field_plans)
@@ -83,8 +83,7 @@ def _compile_field_setter(
         f"    is_value_instance = isinstance({value_var}, _CLS)",
         "    if is_value_instance:",
         f"        {value_var}.layout",
-        f"        values_tuple = _TUPLE_GETTER_VALUES("
-        f"_FIELD_GETTER, {value_var}, _FIELD_COUNT)",
+        f"        values_tuple = _TUPLE_GETTER_VALUES(_FIELD_GETTER, {value_var}, _FIELD_COUNT)",
         "    else:",
         f"        values_tuple = ({value_var},) * _FIELD_COUNT",
         "    new_field_data = {}",

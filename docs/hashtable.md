@@ -33,10 +33,14 @@ sample_data = MyDataValue.random(shape=(num_items_to_insert,), key=key)
 #    HashTable.parallel_insert(table, samples, filled_mask)
 #    'filled_mask' indicates which items in 'sample_data' are valid.
 filled_mask = jnp.ones(num_items_to_insert, dtype=jnp.bool_)
-hash_table, inserted_mask, unique_mask, idxs = HashTable.parallel_insert(hash_table, sample_data, filled_mask)
+hash_table, inserted_mask, unique_mask, idxs = HashTable.parallel_insert(
+    hash_table, sample_data, filled_mask
+)
 
 print(f"HashTable: Inserted {jnp.sum(inserted_mask)} items.")
-print(f"HashTable: Unique items inserted: {jnp.sum(unique_mask)}")  # Number of items that were not already present
+print(
+    f"HashTable: Unique items inserted: {jnp.sum(unique_mask)}"
+)  # Number of items that were not already present
 print(f"HashTable size: {hash_table.size}")
 
 # inserted_mask: boolean array, true if the item at the corresponding input index was successfully inserted.
@@ -65,7 +69,9 @@ print(f"HashTable: Found {jnp.sum(founds)} out of {len(items_to_lookup)} items i
 #    HashTable.insert(table, item_to_insert)
 single_item = MyDataValue.default()
 single_item = single_item.replace(
-    id=jnp.array(999), position=jnp.array([1.0, 2.0, 3.0]), flags=jnp.array([True, False, True, False])
+    id=jnp.array(999),
+    position=jnp.array([1.0, 2.0, 3.0]),
+    flags=jnp.array([True, False, True, False]),
 )
 hash_table, was_inserted, idx = HashTable.insert(hash_table, single_item)
 print(f"HashTable: Single item inserted? {was_inserted}")

@@ -47,6 +47,7 @@ dev = [
     "xtructure[docs]",
     "pre-commit",
     "pytest>=7.0.0",
+    "ruff>=0.15.0",
     "ty==1.2.0",
 ]
 
@@ -61,3 +62,16 @@ addopts = "-v --tb=short"
 markers = [
     "pallas_heap: hardware-specific BGPQ/Pallas heap stress tests; opt in with XTRUCTURE_RUN_PALLAS_HEAP_TESTS=1",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = ["docs/source-app"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+per-file-ignores = { "__init__.py" = ["F401"] }
+
+[tool.ruff.lint.isort]
+known-first-party = ["xtructure", "xtructure_benchmarks"]

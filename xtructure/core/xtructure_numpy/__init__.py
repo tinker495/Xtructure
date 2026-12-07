@@ -88,15 +88,13 @@ def concat(arrays, /, *, axis: int | None = 0):
 @overload
 def concatenate(
     arrays: Iterable[_XtructureT], axis: int | None = 0, dtype: None = None
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
 def concatenate(
     arrays: Iterable[ArrayLike], axis: int | None = 0, dtype: DTypeLike | None = None
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def concatenate(arrays, axis: int | None = 0, dtype: Any | None = None) -> Xtructurable | jax.Array:
@@ -118,8 +116,7 @@ def pad(
     pad_width: Any,
     mode: str | Any = "constant",
     **kwargs: Any,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -128,8 +125,7 @@ def pad(
     pad_width: Any,
     mode: str | Any = "constant",
     **kwargs: Any,
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def pad(
@@ -143,15 +139,13 @@ def pad(
 @overload
 def stack(
     arrays: Iterable[_XtructureT], axis: int = 0, out: None = None, dtype: None = None
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
 def stack(
     arrays: Iterable[ArrayLike], axis: int = 0, out: None = None, dtype: DTypeLike | None = None
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def stack(
@@ -172,8 +166,7 @@ def reshape(
     *,
     copy: None = None,
     out_sharding: None = None,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -184,8 +177,7 @@ def reshape(
     *,
     copy: bool | None = None,
     out_sharding: Any = None,
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def reshape(
@@ -222,8 +214,7 @@ def where(
     *,
     size: None = None,
     fill_value: None = None,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -235,8 +226,7 @@ def where(
     *,
     size: None = None,
     fill_value: None = None,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -248,8 +238,7 @@ def where(
     *,
     size: None = None,
     fill_value: None = None,
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 @overload
@@ -261,8 +250,7 @@ def where(
     *,
     size: int | None = None,
     fill_value: ArrayLike | tuple[ArrayLike, ...] | None = None,
-) -> tuple[jax.Array, ...]:
-    ...
+) -> tuple[jax.Array, ...]: ...
 
 
 def where(
@@ -313,8 +301,7 @@ def take(
     fill_value=None,
     *,
     out_sharding: None = None,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -329,8 +316,7 @@ def take(
     fill_value=None,
     *,
     out_sharding: Any = None,
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def take(
@@ -408,13 +394,11 @@ def take_along_axis(
 
 
 @overload
-def tile(A: _XtructureT, reps: SupportsIndex | Sequence[SupportsIndex]) -> _XtructureT:
-    ...
+def tile(A: _XtructureT, reps: SupportsIndex | Sequence[SupportsIndex]) -> _XtructureT: ...
 
 
 @overload
-def tile(A: ArrayLike, reps: SupportsIndex | Sequence[SupportsIndex]) -> jax.Array:
-    ...
+def tile(A: ArrayLike, reps: SupportsIndex | Sequence[SupportsIndex]) -> jax.Array: ...
 
 
 def tile(
@@ -465,8 +449,7 @@ def update_on_condition(
     values_to_set: _XtructureT | Any,
     *,
     unique_indices: bool = False,
-) -> _XtructureT:
-    ...
+) -> _XtructureT: ...
 
 
 @overload
@@ -477,8 +460,7 @@ def update_on_condition(
     values_to_set: ArrayLike | Any,
     *,
     unique_indices: bool = False,
-) -> jax.Array:
-    ...
+) -> jax.Array: ...
 
 
 def update_on_condition(
@@ -516,13 +498,11 @@ def update_on_condition(
 
 
 @overload
-def expand_dims(a: _XtructureT, axis: int | Sequence[int]) -> _XtructureT:
-    ...
+def expand_dims(a: _XtructureT, axis: int | Sequence[int]) -> _XtructureT: ...
 
 
 @overload
-def expand_dims(a: ArrayLike, axis: int | Sequence[int]) -> jax.Array:
-    ...
+def expand_dims(a: ArrayLike, axis: int | Sequence[int]) -> jax.Array: ...
 
 
 def expand_dims(a, axis: int | Sequence[int]) -> Xtructurable | jax.Array:
