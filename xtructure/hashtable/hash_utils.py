@@ -102,6 +102,22 @@ def _compute_unique_mask_from_uint32eds(
     if uint32eds.ndim == 1:
         uint32eds = uint32eds[:, None]
 
+    # One or two words already form a compact, collision-free sort key.
+    # Padding can retain its own word values because representative election
+    # ignores every unfilled row, including rows with the same key as a live row.
+    word_count = uint32eds.shape[1]
+    if 1 <= word_count <= 2 and batch_len:
+        keys = tuple(uint32eds[:, i] for i in range(word_count))
+        indices = jnp.arange(batch_len, dtype=jnp.int32)
+        *sorted_keys, perm = jax.lax.sort((*keys, indices), num_keys=word_count)
+        changed = sorted_keys[0][1:] != sorted_keys[0][:-1]
+        if word_count == 2:
+            changed |= sorted_keys[1][1:] != sorted_keys[1][:-1]
+        group_starts = jnp.concatenate([jnp.array([True]), changed])
+        sorted_groups = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
+        inverse = jnp.empty_like(indices).at[perm].set(sorted_groups)
+        return _unique_mask_from_group_ids(inverse, filled, unique_key)
+
     # Fast path: group by one 32-bit row hash (u32 keys sort ~L× cheaper than
     # the full-row lexsort), then verify each row equals its group's first
     # member. Row-equal rows always hash equal, so groups can only be too
