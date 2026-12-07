@@ -35,8 +35,7 @@ def cast_declared_dtype(
         dotted_path = _format_path(path)
         dtype_name = str(jnp.dtype(declared_dtype)) if declared_dtype is not None else "None"
         raise TypeError(
-            f"Failed to cast leaf '{dotted_path}' to declared dtype {dtype_name} "
-            f"while {context}."
+            f"Failed to cast leaf '{dotted_path}' to declared dtype {dtype_name} while {context}."
         ) from exc
 
 

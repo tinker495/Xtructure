@@ -23,7 +23,9 @@ pq_batch_size = 64  # Items to insert/delete per operation
 priority_queue = BGPQ.build(pq_total_size, pq_batch_size, MyHeapItem)
 # Note: MyHeapItem (the class itself) is passed.
 
-print(f"BGPQ: Built with max_size={priority_queue.max_size}, batch_size={priority_queue.batch_size}")
+print(
+    f"BGPQ: Built with max_size={priority_queue.max_size}, batch_size={priority_queue.batch_size}"
+)
 
 # 2. Prepare keys and values to insert
 num_items_to_insert_pq = 150
@@ -45,7 +47,9 @@ for i in range(0, num_items_to_insert_pq, pq_batch_size):
     current_values_chunk = jax.tree_util.tree_map(lambda arr: arr[start_idx:end_idx], values_for_pq)
 
     # Pad the chunk if it's smaller than pq_batch_size
-    keys_to_insert, values_to_insert = BGPQ.make_batched(current_keys_chunk, current_values_chunk, pq_batch_size)
+    keys_to_insert, values_to_insert = BGPQ.make_batched(
+        current_keys_chunk, current_values_chunk, pq_batch_size
+    )
 
     priority_queue = BGPQ.insert(priority_queue, keys_to_insert, values_to_insert)
 
