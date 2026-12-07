@@ -61,7 +61,9 @@ print(f"Where result IDs: {selected.id}")  # [1, -1, 3]
 
 # 5. Unique mask for filtering duplicates
 data_with_dupes = SimpleData.default(shape=(5,))
-data_with_dupes = data_with_dupes.replace(id=jnp.array([1, 2, 1, 3, 2]), value=jnp.array([1.0, 2.0, 1.0, 3.0, 2.0]))
+data_with_dupes = data_with_dupes.replace(
+    id=jnp.array([1, 2, 1, 3, 2]), value=jnp.array([1.0, 2.0, 1.0, 3.0, 2.0])
+)
 unique_mask = xnp.unique_mask(data_with_dupes)
 print(f"Unique mask: {unique_mask}")  # [True, True, False, True, False]
 

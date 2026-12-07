@@ -105,7 +105,9 @@ priority_queue = BGPQ.build(
     pq_batch_size,
     MyDataValue,
 )
-print(f"BGPQ: Built with max_size={priority_queue.max_size}, batch_size={priority_queue.batch_size}")
+print(
+    f"BGPQ: Built with max_size={priority_queue.max_size}, batch_size={priority_queue.batch_size}"
+)
 
 # Prepare a batch of keys and values to insert
 key, subkey1, subkey2 = jax.random.split(key, 3)
@@ -128,12 +130,14 @@ print("\n--- Xtructure NumPy Operations Example ---")
 # Create some test data
 data1 = MyDataValue.default((3,))
 data1 = data1.replace(
-    a=jnp.array([1, 2, 3], dtype=jnp.uint8), b=jnp.array([[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]]], dtype=jnp.uint32)
+    a=jnp.array([1, 2, 3], dtype=jnp.uint8),
+    b=jnp.array([[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]]], dtype=jnp.uint32),
 )
 
 data2 = MyDataValue.default((2,))
 data2 = data2.replace(
-    a=jnp.array([4, 5], dtype=jnp.uint8), b=jnp.array([[[7.0, 8.0]], [[9.0, 10.0]]], dtype=jnp.uint32)
+    a=jnp.array([4, 5], dtype=jnp.uint8),
+    b=jnp.array([[[7.0, 8.0]], [[9.0, 10.0]]], dtype=jnp.uint32),
 )
 
 # Concatenate dataclasses
@@ -167,7 +171,8 @@ indices = jnp.array([0, 1])
 condition = jnp.array([True, False])
 new_values = MyDataValue.default((2,))
 new_values = new_values.replace(
-    a=jnp.array([99, 100], dtype=jnp.uint8), b=jnp.array([[[99.0, 99.0]], [[100.0, 100.0]]], dtype=jnp.uint32)
+    a=jnp.array([99, 100], dtype=jnp.uint8),
+    b=jnp.array([[[99.0, 99.0]], [[100.0, 100.0]]], dtype=jnp.uint32),
 )
 updated = xnp.update_on_condition(data1, indices, condition, new_values)
 print(f"XNP: Updated elements: {updated.a}")

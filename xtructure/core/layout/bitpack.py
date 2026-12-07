@@ -308,12 +308,12 @@ def pack_field(
     if arr.shape[: len(batch_shape)] != batch_shape:
         raise ValueError(
             f"Unpacked value batch_shape mismatch: expected {batch_shape}, "
-            f"got {arr.shape[:len(batch_shape)]}."
+            f"got {arr.shape[: len(batch_shape)]}."
         )
     if arr.shape[len(batch_shape) :] != unpacked_shape:
         raise ValueError(
             f"Unpacked value trailing shape mismatch: expected {unpacked_shape}, "
-            f"got {arr.shape[len(batch_shape):]}."
+            f"got {arr.shape[len(batch_shape) :]}."
         )
 
     expected_packed_len = packed_layout.packed_byte_count
