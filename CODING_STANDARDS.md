@@ -5,7 +5,7 @@ Explain non-obvious invariants in comments. Keep experiment records in local `ru
 
 ## Structural review
 
-Look beyond the edited lines for duplicated ownership, shotgun surgery, delegation-only wrappers and eroded stage boundaries. Prefer deep modules with narrow interfaces. Flag single-implementation interfaces, unused configuration and replacements for standard-library functionality when deletion would simplify the design. Present findings in severity order with evidence and consequences. Review new commits before sign-off. Treat private or unsanctioned cross-package imports as boundary violations. CI handles formatting and linting. Test changes require the authorization specified in [AGENTS.md](AGENTS.md).
+Look beyond the edited lines for duplicated ownership, shotgun surgery, delegation-only wrappers and eroded stage boundaries. Prefer deep modules with narrow interfaces. Flag single-implementation interfaces, unused configuration and replacements for standard-library functionality when deletion would simplify the design. Test observable behavior and boundary validation rather than echoing tunable configuration defaults (`Config().field == default`); flag default-mirror assertions as redundant coupling. Present findings in severity order with evidence and consequences. Review new commits before sign-off. Treat private or unsanctioned cross-package imports as boundary violations. CI handles formatting and linting. Test changes require the authorization specified in [AGENTS.md](AGENTS.md).
 
 ## Cross-repository ownership
 
