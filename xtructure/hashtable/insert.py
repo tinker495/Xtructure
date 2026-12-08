@@ -218,7 +218,7 @@ def _hashtable_parallel_insert_internal(
     index: BucketIdx,
     updatable: jax.Array,
     fingerprints: jax.Array,
-) -> tuple[Any, BucketIdx]:
+) -> tuple[Any, BucketIdx, jax.Array]:
     initial_slots, all_fit = _allocate_initial_bucket_slots(table, index, updatable)
     index, pending = jax.lax.cond(
         all_fit,
@@ -254,7 +254,7 @@ def _hashtable_parallel_insert_internal(
         bucket_fill_levels=new_bucket_fill_levels,
         size=new_size,
     )
-    return table, index
+    return table, index, successful
 
 
 def _commit_resolved_slots(
@@ -265,10 +265,10 @@ def _commit_resolved_slots(
     unique_filled: jax.Array,
     steps: jax.Array,
     fingerprints: jax.Array,
-) -> tuple[Any, jax.Array, BucketIdx]:
+) -> tuple[Any, jax.Array, jax.Array, BucketIdx]:
     updatable = jnp.logical_and(~found, unique_filled)
 
-    updated_table, inserted_idx = _hashtable_parallel_insert_internal(
+    updated_table, inserted_idx, inserted = _hashtable_parallel_insert_internal(
         table, inputs, steps, idx, updatable, fingerprints
     )
 
@@ -291,7 +291,8 @@ def _commit_resolved_slots(
     )
     return (
         updated_table,
-        updatable,
+        inserted,
+        unique_filled & (found | inserted),
         BucketIdx(index=provisional_index, slot_index=provisional_slot_index),
     )
 
@@ -310,12 +311,12 @@ def _parallel_insert_resolved_jit(
         index=jnp.where(filled, slots.bucket.index, slots.initial_bucket),
         slot_index=jnp.where(filled, slots.bucket.slot_index, SLOT_IDX_DTYPE(0)),
     )
-    updated, inserted, placed = _commit_resolved_slots(
+    updated, inserted, present, placed = _commit_resolved_slots(
         table, inputs, idx, slots.found | ~filled, filled, slots.step, slots.fingerprint
     )
     flat = placed.index * SIZE_DTYPE(table.bucket_size) + placed.slot_index
     # The unique insertion contract maps masked lanes to the first representative.
-    return updated, inserted, filled, HashIdx(index=jnp.where(filled, flat, flat[:1]))
+    return updated, inserted, present, HashIdx(index=jnp.where(filled, flat, flat[:1]))
 
 
 @partial(jax.jit, static_argnames=("assume_unique",))
@@ -378,12 +379,12 @@ def _hashtable_parallel_insert_jit(
             ),
         )
 
-        updated_table, updatable, placed = _commit_resolved_slots(
+        updated_table, inserted, present, placed = _commit_resolved_slots(
             table, inputs, idx, found, unique_filled, steps, fingerprints
         )
         indices = placed.index[representative_indices] * SIZE_DTYPE(table.bucket_size)
         indices += placed.slot_index[representative_indices]
-        return updated_table, updatable, unique_filled, HashIdx(index=indices)
+        return updated_table, inserted, present, HashIdx(index=indices)
 
     def _empty_insert(_):
         return (
