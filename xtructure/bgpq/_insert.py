@@ -44,7 +44,6 @@ def _bgpq_merge_buffer_jit(heap: Any, blockk: jax.Array, blockv: Xtructurable):
     # Concatenate block and buffer
     sorted_key, sorted_idx = merge_array_backend(blockk, heap.key_buffer)
     val = xnp_concatenate([blockv, heap.val_buffer], axis=0)
-    val = val[sorted_idx]
 
     # Check for active elements (non-infinity)
     n_filled = jnp.sum(jnp.isfinite(sorted_key), dtype=SIZE_DTYPE)
@@ -55,9 +54,10 @@ def _bgpq_merge_buffer_jit(heap: Any, blockk: jax.Array, blockv: Xtructurable):
     # window; the buffer gets the complement). A lax.cond here costs a host
     # predicate readback (sync) per insert call; where selects the same bits.
     blockk = jnp.where(buffer_overflow, sorted_key[:n], sorted_key[-n:])
-    blockv = xnp_where(buffer_overflow, val[:n], val[-n:])
+    # Select the output permutation before gathering each payload leaf.
+    blockv = val[jnp.where(buffer_overflow, sorted_idx[:n], sorted_idx[-n:])]
     key_buffer = jnp.where(buffer_overflow, sorted_key[n:], sorted_key[:-n])
-    val_buffer = xnp_where(buffer_overflow, val[n:], val[:-n])
+    val_buffer = val[jnp.where(buffer_overflow, sorted_idx[n:], sorted_idx[:-n])]
 
     buffer_size = jnp.where(buffer_overflow, n_filled - n, n_filled).astype(SIZE_DTYPE)
     heap = heap.replace(key_buffer=key_buffer, val_buffer=val_buffer, buffer_size=buffer_size)
