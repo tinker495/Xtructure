@@ -38,13 +38,11 @@ hash_table, inserted_mask, unique_mask, idxs = HashTable.parallel_insert(
 )
 
 print(f"HashTable: Inserted {jnp.sum(inserted_mask)} items.")
-print(
-    f"HashTable: Unique items inserted: {jnp.sum(unique_mask)}"
-)  # Number of items that were not already present
+print(f"HashTable: Unique input items present: {jnp.sum(unique_mask)}")
 print(f"HashTable size: {hash_table.size}")
 
 # inserted_mask: boolean array, true if the item at the corresponding input index was successfully inserted.
-# unique_mask: boolean array, true if the inserted item was unique (not a duplicate).
+# unique_mask: active representatives found in the table or successfully inserted.
 # idxs: HashIdx object containing indices in the hash table where items were stored.
 
 # 5. Lookup data
@@ -91,9 +89,9 @@ print(f"HashTable: Single item inserted? {was_inserted}")
     *   `filled_mask`: A boolean JAX array indicating which entries in `inputs` are valid. If `None`, all inputs are considered valid.
     *   Returns a tuple of:
         *   `updated_table`: The updated HashTable instance
-        *   `inserted_mask`: Active unique misses submitted to the allocator. Under capacity or probe exhaustion, placement can fail for a submitted miss.
-        *   `unique_mask`: Boolean array, true if the item was new and not a duplicate
-        *   `idxs`: A `HashIdx` object containing `.index` for where items were stored
+        *   `inserted_mask`: Active representatives successfully inserted by this call.
+        *   `unique_mask`: Active representatives found in the table or successfully inserted. Capacity or probe exhaustion clears both masks for an unplaced row.
+        *   `idxs`: Slot indices for the present representatives, also mapped to their duplicates. A failed placement has no valid slot.
 *   **`HashTable.lookup(table, item_to_lookup)`**:
     *   Returns `idx` (a `HashIdx` object with `.index`) and `found` (boolean).
     *   If `found` is true, the item can be retrieved from `table.table[idx.index]`.
@@ -122,5 +120,5 @@ after modifying the table.
 ```python
 # active selects unique rows; keep is a further application-level filter.
 idxs, found, slots = table.resolve_parallel(states, active)
-updated, misses, selected, idxs = table.parallel_insert_resolved(states, slots, active & keep)
+updated, inserted, present, idxs = table.parallel_insert_resolved(states, slots, active & keep)
 ```
