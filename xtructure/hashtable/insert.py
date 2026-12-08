@@ -124,7 +124,6 @@ def _allocate_bucket_slots(
         sorted_buckets, perm = jax.lax.sort((bucket_keys, batch_idx), dimension=0, is_stable=True)
         sorted_pending = pending[perm]
         sorted_assigned = assigned[perm]
-        valid_sorted = sorted_buckets != sentinel
 
         group_starts = jnp.concatenate(
             [jnp.array([True]), sorted_buckets[1:] != sorted_buckets[:-1]], axis=0
@@ -142,23 +141,16 @@ def _allocate_bucket_slots(
         group_base = jax.lax.associative_scan(jnp.maximum, group_base_marks)
         pending_rank = pending_prefix - group_base - SIZE_DTYPE(1)
 
-        safe_buckets = jnp.where(valid_sorted, sorted_buckets, capacity)
-        first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
-        rank_offset = assigned_per_group[group_id] + pending_rank
-        proposed_slots = first_free + rank_offset
-        sorted_probe_count = probe_count[perm]
-        accepted_sorted = (
-            sorted_pending
-            & (proposed_slots < bucket_size)
-            & (sorted_probe_count + rank_offset <= max_probes)
-        )
-
-        accepted = jnp.zeros_like(pending).at[perm].set(accepted_sorted)
-        proposed = jnp.zeros((batch_size,), dtype=SIZE_DTYPE).at[perm].set(proposed_slots)
+        # Only the rank depends on sorted order. Keep fill levels, probe counts
+        # and eligibility in the original lanes throughout the rest of the round.
+        sorted_ranks = assigned_per_group[group_id] + pending_rank
+        rank_offset = jnp.empty_like(sorted_ranks).at[perm].set(sorted_ranks)
+        current_fill = table.bucket_fill_levels[buckets].astype(SIZE_DTYPE)
+        proposed = current_fill + rank_offset
+        accepted = pending & (proposed < bucket_size) & (probe_count + rank_offset <= max_probes)
         slots = jnp.where(accepted, proposed, slots)
         assigned = assigned | accepted
 
-        current_fill = table.bucket_fill_levels[buckets].astype(SIZE_DTYPE)
         steps_to_next = jnp.maximum(SIZE_DTYPE(1), bucket_size - current_fill)
         overflow = (
             pending
