@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.abspath(".."))
 project = "Xtructure"
 copyright = "2024, tinker495"
 author = "tinker495"
-release = "0.1.2"
+release = "0.1.5"
 
 # Extensions
 extensions = [
