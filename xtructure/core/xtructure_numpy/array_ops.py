@@ -1,5 +1,6 @@
 from typing import Any, Union
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -69,8 +70,7 @@ def _update_array_on_condition(
     ):
         # A stable key/lane sort uses batch-sized storage. Keep the dense
         # scatter-min path when its destination map is smaller than the sort buffers.
-        lanes = jnp.argsort(keys, stable=True)
-        sorted_keys = keys[lanes]
+        sorted_keys, lanes = jax.lax.sort_key_val(keys, jnp.arange(num_updates), is_stable=True)
         first = jnp.concatenate(
             (jnp.ones((1,), dtype=jnp.bool_), sorted_keys[1:] != sorted_keys[:-1])
         )
