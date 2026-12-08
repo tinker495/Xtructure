@@ -120,31 +120,21 @@ def _allocate_bucket_slots(
         carry: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         buckets, slots, pending, assigned, probe_count = carry
-        bucket_keys = jnp.where(updatable, buckets, sentinel)
-        sorted_buckets, perm = jax.lax.sort((bucket_keys, batch_idx), dimension=0, is_stable=True)
-        sorted_pending = pending[perm]
-        sorted_assigned = assigned[perm]
-        valid_sorted = sorted_buckets != sentinel
-
+        # Assigned rows reserve the first slots; pending rows then claim slots
+        # in their original batch order. Rows that stopped probing reserve none.
+        bucket_keys = jnp.where(assigned | pending, buckets, sentinel)
+        sorted_buckets, sorted_pending, perm = jax.lax.sort(
+            (bucket_keys, pending, batch_idx), dimension=0, is_stable=True, num_keys=2
+        )
         group_starts = jnp.concatenate(
             [jnp.array([True]), sorted_buckets[1:] != sorted_buckets[:-1]], axis=0
         )
-        group_id = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
-        assigned_per_group = (
-            jnp.zeros((batch_size,), dtype=SIZE_DTYPE)
-            .at[group_id]
-            .add(sorted_assigned.astype(SIZE_DTYPE))
-        )
+        positions = batch_idx.astype(SIZE_DTYPE)
+        group_start = jax.lax.cummax(jnp.where(group_starts, positions, SIZE_DTYPE(0)))
+        rank_offset = positions - group_start
 
-        pending_prefix = jnp.cumsum(sorted_pending.astype(SIZE_DTYPE))
-        prefix_before = pending_prefix - sorted_pending.astype(SIZE_DTYPE)
-        group_base_marks = jnp.where(group_starts, prefix_before, SIZE_DTYPE(0))
-        group_base = jax.lax.associative_scan(jnp.maximum, group_base_marks)
-        pending_rank = pending_prefix - group_base - SIZE_DTYPE(1)
-
-        safe_buckets = jnp.where(valid_sorted, sorted_buckets, capacity)
+        safe_buckets = jnp.where(sorted_buckets != sentinel, sorted_buckets, capacity)
         first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
-        rank_offset = assigned_per_group[group_id] + pending_rank
         proposed_slots = first_free + rank_offset
         sorted_probe_count = probe_count[perm]
         accepted_sorted = (
