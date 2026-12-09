@@ -7,8 +7,8 @@ import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.xtructure_numpy import stack as xnp_stack
 from ..core.xtructure_numpy import where as xnp_where
+from ._backend import merge_array_backend
 from ._merge import merge_sort_split
 
 
@@ -75,19 +75,20 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
         x = jnp.where(swap, left_child, right_child)
         y = jnp.where(swap, right_child, left_child)
 
-        # Merge and swap nodes
-        ky, vy, kx, vx = merge_sort_split(
-            heap.key_store[left_child],
-            heap.val_store[left_child],
-            heap.key_store[right_child],
-            heap.val_store[right_child],
+        # Compose the two stable merge orders before reading the payload leaves.
+        # Both key merges need only keys and their source positions.
+        width = heap.batch_size
+        children, child_order = merge_array_backend(
+            heap.key_store[left_child], heap.key_store[right_child]
         )
-        kc, vc, ky, vy = merge_sort_split(
-            heap.key_store[current_node], heap.val_store[current_node], ky, vy
-        )
+        merged, parent_order = merge_array_backend(heap.key_store[current_node], children[:width])
+        source = jnp.concatenate((jnp.arange(width), width + child_order[:width]))[parent_order]
+        source = jnp.stack((source[width:], source[:width], width + child_order[width:]))
+        source_rows = jnp.stack((current_node, left_child, right_child))[source // width]
+        source_cols = source % width
+        val_updates = jax.tree.map(lambda store: store[source_rows, source_cols], heap.val_store)
         key_indices = jnp.stack((y, current_node, x)).astype(jnp.int32)
-        key_updates = jnp.stack((ky, kc, kx), axis=0)
-        val_updates = xnp_stack((vy, vc, vx), axis=0)
+        key_updates = jnp.stack((merged[width:], merged[:width], children[width:]), axis=0)
         if heap.branch_size <= jnp.iinfo(jnp.int32).max:
             # Drop stopped sifts instead of reading three rows to write them back.
             write_rows = jnp.where(active, key_indices, heap.branch_size)
