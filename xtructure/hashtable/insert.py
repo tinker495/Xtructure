@@ -130,21 +130,16 @@ def _allocate_bucket_slots(
             [jnp.array([True]), sorted_buckets[1:] != sorted_buckets[:-1]], axis=0
         )
         group_id = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
-        assigned_per_group = (
-            jnp.zeros((batch_size,), dtype=SIZE_DTYPE)
-            .at[group_id]
-            .add(sorted_assigned.astype(SIZE_DTYPE))
-        )
-
         pending_prefix = jnp.cumsum(sorted_pending.astype(SIZE_DTYPE))
         prefix_before = pending_prefix - sorted_pending.astype(SIZE_DTYPE)
-        group_base_marks = jnp.where(group_starts, prefix_before, SIZE_DTYPE(0))
-        group_base = jax.lax.associative_scan(jnp.maximum, group_base_marks)
-        pending_rank = pending_prefix - group_base - SIZE_DTYPE(1)
+        # Each bucket's rank starts after its assigned rows. Subtract the global
+        # pending prefix once at the bucket head in the same grouped sum.
+        offsets = sorted_assigned.astype(SIZE_DTYPE) - jnp.where(group_starts, prefix_before, 0)
+        bucket_offsets = jnp.zeros((batch_size,), dtype=SIZE_DTYPE).at[group_id].add(offsets)
 
         safe_buckets = jnp.where(valid_sorted, sorted_buckets, capacity)
         first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
-        rank_offset = assigned_per_group[group_id] + pending_rank
+        rank_offset = pending_prefix + bucket_offsets[group_id] - SIZE_DTYPE(1)
         proposed_slots = first_free + rank_offset
         sorted_probe_count = probe_count[perm]
         accepted_sorted = (
