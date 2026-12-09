@@ -70,37 +70,19 @@ def _merge_interleaved_kernel(ak_ref, bk_ref, merged_keys_ref, merged_indices_re
         main_loop_cond, main_loop_body, initial_main_loop_state
     )
 
-    initial_ak_loop_state = (idx_a, out_ptr)
-
-    def ak_loop_cond(state):
-        current_idx_a, _ = state
-        return current_idx_a < a_end
-
-    def ak_loop_body(state):
-        current_idx_a, current_out_ptr = state
-        val_to_store = ak_ref[current_idx_a]
-        val_casted = val_to_store.astype(merged_keys_ref.dtype)
-        merged_keys_ref[current_out_ptr] = val_casted
-        merged_indices_ref[current_out_ptr] = current_idx_a
-        return current_idx_a + 1, current_out_ptr + 1
-
-    idx_a, out_ptr = jax.lax.while_loop(ak_loop_cond, ak_loop_body, initial_ak_loop_state)
-
-    initial_bk_loop_state = (idx_b, out_ptr)
-
-    def bk_loop_cond(state):
-        current_idx_b, _ = state
-        return current_idx_b < b_end
-
-    def bk_loop_body(state):
-        current_idx_b, current_out_ptr = state
-        val_to_store = bk_ref[current_idx_b]
-        val_casted = val_to_store.astype(merged_keys_ref.dtype)
-        merged_keys_ref[current_out_ptr] = val_casted
-        merged_indices_ref[current_out_ptr] = n + current_idx_b
-        return current_idx_b + 1, current_out_ptr + 1
-
-    jax.lax.while_loop(bk_loop_cond, bk_loop_body, initial_bk_loop_state)
+    # At most one input has a suffix left in this tile. Its source and output
+    # positions advance together, so the lanes can copy it in parallel.
+    lane = jnp.arange(BLOCK_SIZE, dtype=jnp.int32)
+    a_remains = idx_a < a_end
+    take_a = lane < a_end - idx_a
+    take_b = lane < b_end - idx_b
+    a = pltriton.load(ak_ref.at[idx_a + lane], mask=take_a, other=0)
+    b = pltriton.load(bk_ref.at[idx_b + lane], mask=take_b, other=0)
+    key = jnp.where(a_remains, a, b).astype(merged_keys_ref.dtype)
+    source = jnp.where(a_remains, idx_a + lane, n + idx_b + lane)
+    active = take_a | take_b
+    pltriton.store(merged_keys_ref.at[out_ptr + lane], key, mask=active)
+    pltriton.store(merged_indices_ref.at[out_ptr + lane], source, mask=active)
 
 
 def _merge_ranked_tile(ak_ref, bk_ref, merged_keys_ref, merged_indices_ref, block_idx):
