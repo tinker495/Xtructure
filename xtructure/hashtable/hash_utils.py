@@ -74,6 +74,28 @@ def _unique_mask_from_group_ids(
     return unique_mask, representative_indices
 
 
+def _short_row_fp16_representatives(
+    inverse: jax.Array, filled: jax.Array, costs: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    batch_len = filled.shape[0]
+    indices = jnp.arange(batch_len, dtype=jnp.int32)
+    # One unsigned minimum elects both the lowest cost and the earliest row.
+    # Ascending IEEE order complements negative bits and flips positive sign bits.
+    bits = jax.lax.bitcast_convert_type(jnp.where(costs == 0, jnp.float16(0), costs), jnp.uint16)
+    sign = jnp.uint16(0x8000)
+    rank = bits ^ jnp.where((bits & sign) != 0, jnp.uint16(0xFFFF), sign)
+    candidate = (rank.astype(jnp.uint32) << jnp.uint32(16)) | indices.astype(jnp.uint32)
+    # A live NaN poisons the original group's minimum and returns row zero.
+    sentinel = jnp.uint32(0xFFFFFFFF)
+    candidate = jnp.where(filled, jnp.where(jnp.isnan(costs), jnp.uint32(0), candidate), sentinel)
+    winners = jnp.full((batch_len,), sentinel).at[inverse].min(candidate)
+    winner = winners[inverse]
+    representatives = jnp.where(
+        filled & (winner != sentinel), winner & jnp.uint32(0xFFFF), 0
+    ).astype(jnp.int32)
+    return filled & (indices == representatives), representatives
+
+
 def _unique_groups_exact(uint32eds: jax.Array, filled: jax.Array) -> jax.Array:
     """Exact row grouping via full-row unique (multi-column lexsort)."""
     batch_len = filled.shape[0]
@@ -116,6 +138,11 @@ def _compute_unique_mask_from_uint32eds(
         group_starts = jnp.concatenate([jnp.array([True]), changed])
         sorted_groups = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
         inverse = jnp.empty_like(indices).at[perm].set(sorted_groups)
+        # Wider rows use fingerprint verification with a different live-buffer footprint.
+        if unique_key is not None and batch_len <= 65536:
+            costs = jnp.asarray(unique_key)
+            if costs.dtype == jnp.float16:
+                return _short_row_fp16_representatives(inverse, filled, costs)
         return _unique_mask_from_group_ids(inverse, filled, unique_key)
 
     # Fast path: group by one 32-bit row hash (u32 keys sort ~L× cheaper than
