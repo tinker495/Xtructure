@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.hash import hash_fast_uint32ed, hash_fast_uint32ed_batched
+from ..core.hash import hash_batched_value_rows, hash_fast_uint32ed, hash_fast_uint32ed_batched
 from ..core.protocol import Xtructurable
 from .constants import (
     DOUBLE_HASH_SECONDARY_DELTA,
@@ -267,7 +267,7 @@ def get_new_idx_byterized_batched(
     hash_value, uint32ed = inputs.hash_with_uint32ed(seed)  # ((n,), (n, lanes))
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
-    secondary_hash = hash_fast_uint32ed_batched(uint32ed, secondary_seed)  # (n,)
+    secondary_hash = hash_batched_value_rows(inputs, uint32ed, secondary_seed)  # (n,)
     idx = _modulus_reduce(hash_value, modulus)  # (n,)
     step = _normalize_probe_step(secondary_hash, modulus)  # (n,)
     length = jnp.uint32(uint32ed.shape[1])  # scalar (per-row lane count)

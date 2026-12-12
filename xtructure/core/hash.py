@@ -317,17 +317,40 @@ def _uint32ed(self) -> jax.Array:
     return batched_tree_to_uint32_rows(self, self.shape[0])
 
 
+@jax.jit
+def _hash_word_pair(rows: jax.Array, seed: jax.typing.ArrayLike) -> jax.Array:
+    """Fold two full words with one XOR instead of a row reduction."""
+    rows = jnp.asarray(rows, dtype=jnp.uint32)
+    seed = jnp.uint32(seed)
+    lo = _avalanche32(rows[:, 0] ^ seed)
+    hi = _avalanche32(rows[:, 1] ^ jnp.uint32(0x9E3779B1) ^ seed)
+    return _avalanche32(lo ^ hi ^ jnp.uint32(rows.shape[1] << 2) ^ seed)
+
+
+def hash_batched_value_rows(value: Any, rows: jax.Array, seed: jax.typing.ArrayLike) -> jax.Array:
+    """Hash an instance's canonical rows for either seed of a double hash."""
+    if rows.shape[1] == 2 and jnp.ndim(seed) == 0:
+        # Splitting a padded or concatenated key can keep an extra buffer
+        # live. Restrict the direct XOR to one full, unpadded leaf.
+        leaves = jax.tree_util.tree_leaves(value)
+        if len(leaves) == 1:
+            leaf = jnp.asarray(leaves[0])
+            if math.prod(leaf.shape[1:]) * leaf.dtype.itemsize == 8:
+                return _hash_word_pair(rows, seed)
+    return hash_fast_uint32ed_batched(rows, seed)
+
+
 def _h(self, seed: int = 0) -> jax.Array:
     """Hash polymorphic by Instance Layout.
 
     SINGLE  -> scalar hash.
-    BATCHED -> ``(batch,)`` hash array via :func:`hash_fast_uint32ed_batched`.
+    BATCHED -> ``(batch,)`` hash array from the canonical word rows.
     """
     st = self.structured_type
     if st is StructuredType.SINGLE:
         return hash_fast_uint32ed(tree_to_uint32(self), seed)
     rows = batched_tree_to_uint32_rows(self, self.shape[0])
-    return hash_fast_uint32ed_batched(rows, seed)
+    return hash_batched_value_rows(self, rows, seed)
 
 
 def _h_with_uint32ed(self, seed: int = 0) -> tuple[jax.Array, jax.Array]:
@@ -341,4 +364,4 @@ def _h_with_uint32ed(self, seed: int = 0) -> tuple[jax.Array, jax.Array]:
         u = tree_to_uint32(self)
         return hash_fast_uint32ed(u, seed), u
     u = batched_tree_to_uint32_rows(self, self.shape[0])
-    return hash_fast_uint32ed_batched(u, seed), u
+    return hash_batched_value_rows(self, u, seed), u
