@@ -146,8 +146,8 @@ def _compute_unique_mask_from_uint32eds(
         return _unique_mask_from_group_ids(inverse, filled, unique_key)
 
     # Fast path: group by one 32-bit row hash (u32 keys sort ~L× cheaper than
-    # the full-row lexsort), then verify each row equals its group's first
-    # member. Row-equal rows always hash equal, so groups can only be too
+    # the full-row lexsort), then verify adjacent members of each
+    # equal-hash run. Row-equal rows always hash equal, so groups can only be too
     # coarse — and any coarseness is caught by the verification and routed to
     # the exact full-row unique. Dedup stays EXACT for adversarial inputs.
     if row_hash is None:
@@ -158,7 +158,6 @@ def _compute_unique_mask_from_uint32eds(
     sorted_hash, sorted_idx = jax.lax.sort_key_val(masked_hash, indices, is_stable=True)
     sorted_filled = filled[sorted_idx]
     new_group = jnp.concatenate([jnp.array([True]), sorted_hash[1:] != sorted_hash[:-1]])
-    has_multi_filled_group = jnp.any(~new_group[1:] & (sorted_filled[1:] | sorted_filled[:-1]))
 
     def group_ids():
         # If padding shares UINT32_MAX with a live hash, at least two positions
@@ -167,6 +166,18 @@ def _compute_unique_mask_from_uint32eds(
         gids = jnp.where(sorted_filled, dense, batch_len - 1)
         return jnp.zeros((batch_len,), dtype=jnp.int32).at[sorted_idx].set(gids)
 
+    def verify(inverse_fast):
+        # In an equal-hash run all rows match iff each adjacent pair matches.
+        # Padding can share the all-ones hash with a live row. Route mixed
+        # runs to the exact fallback so gaps cannot hide a collision.
+        ordered = uint32eds[sorted_idx]
+        unequal = jnp.any(ordered[1:] != ordered[:-1], axis=1)
+        mixed = sorted_filled[1:] != sorted_filled[:-1]
+        conflict = jnp.any(~new_group[1:] & (mixed | (sorted_filled[1:] & unequal)))
+        return jax.lax.cond(
+            conflict, lambda: _unique_groups_exact(uint32eds, filled), lambda: inverse_fast
+        )
+
     # Smaller shapes lost the saved scans to branch overhead on the GPU gate.
     use_singleton_shortcut = (
         unique_key is None
@@ -174,20 +185,10 @@ def _compute_unique_mask_from_uint32eds(
         and (batch_len >= 8192 or (batch_len >= 4096 and uint32eds.shape[1] >= 8))
     )
     if use_singleton_shortcut:
+        has_multi_filled_group = jnp.any(~new_group[1:] & (sorted_filled[1:] | sorted_filled[:-1]))
 
         def _grouped_result() -> tuple[jax.Array, jax.Array]:
-            inverse_fast = group_ids()
-            first_member = (
-                jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inverse_fast].min(indices)
-            )
-            rep_rows = uint32eds[first_member[inverse_fast]]
-            row_matches_rep = jnp.all(uint32eds == rep_rows, axis=1)
-            hash_collision = jnp.any(jnp.logical_and(filled, jnp.logical_not(row_matches_rep)))
-            inverse = jax.lax.cond(
-                hash_collision,
-                lambda: _unique_groups_exact(uint32eds, filled),
-                lambda: inverse_fast,
-            )
+            inverse = verify(group_ids())
             return _unique_mask_from_group_ids(inverse, filled, unique_key)
 
         return jax.lax.cond(
@@ -196,22 +197,7 @@ def _compute_unique_mask_from_uint32eds(
             lambda: (filled, jnp.where(filled, indices, 0)),
         )
 
-    inverse_fast = group_ids()
-
-    def _verified_inverse() -> jax.Array:
-        first_member = (
-            jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inverse_fast].min(indices)
-        )
-        rep_rows = uint32eds[first_member[inverse_fast]]
-        row_matches_rep = jnp.all(uint32eds == rep_rows, axis=1)
-        hash_collision = jnp.any(jnp.logical_and(filled, jnp.logical_not(row_matches_rep)))
-        return jax.lax.cond(
-            hash_collision,
-            lambda: _unique_groups_exact(uint32eds, filled),
-            lambda: inverse_fast,
-        )
-
-    inverse = jax.lax.cond(has_multi_filled_group, _verified_inverse, lambda: inverse_fast)
+    inverse = verify(group_ids())
     return _unique_mask_from_group_ids(inverse, filled, unique_key)
 
 
