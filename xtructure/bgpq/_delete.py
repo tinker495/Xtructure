@@ -8,7 +8,6 @@ import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.xtructure_numpy import stack as xnp_stack
-from ..core.xtructure_numpy import where as xnp_where
 from ._merge import merge_sort_split
 
 
@@ -19,7 +18,7 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
     refilled the root from the buffer; on GPU that conditional is a host
     predicate readback plus pass-through copies of the whole store. Instead
     the empty case merges an all-inf "last node" with the buffer, which yields
-    the same root keys / cleared buffer, and the sift-down rounds stay masked.
+    the same root keys / cleared buffer, and no sift-down level remains.
     """
     last = jnp.where(empty, SIZE_DTYPE(0), heap.heap_size)
     heap = heap.replace(
@@ -63,10 +62,15 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
         min_lr = jnp.minimum(heap.key_store[left][0], heap.key_store[r][0])
         return max_c > min_lr
 
+    def _continue(var):
+        # Once a parent is ordered the remaining rounds cannot change the heap.
+        heap, current, remaining = var
+        left, right = _lr(current)
+        return (remaining > 0) & _violated(heap, current, left, right)
+
     def _round(var):
-        """Sift one level while a child still violates the heap property."""
-        heap, current_node, left_child, right_child, active = var
-        active = jnp.logical_and(active, _violated(heap, current_node, left_child, right_child))
+        heap, current_node, remaining = var
+        left_child, right_child = _lr(current_node)
         max_left_child = heap.key_store[left_child][-1]
         max_right_child = heap.key_store[right_child][-1]
 
@@ -88,39 +92,16 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
         key_indices = jnp.stack((y, current_node, x)).astype(jnp.int32)
         key_updates = jnp.stack((ky, kc, kx), axis=0)
         val_updates = xnp_stack((vy, vc, vx), axis=0)
-        if heap.branch_size <= jnp.iinfo(jnp.int32).max:
-            # Drop stopped sifts instead of reading three rows to write them back.
-            write_rows = jnp.where(active, key_indices, heap.branch_size)
-            heap = heap.replace(
-                key_store=heap.key_store.at[write_rows].set(key_updates, mode="drop"),
-                val_store=jax.tree.map(
-                    lambda store, values: store.at[write_rows].set(values, mode="drop"),
-                    heap.val_store,
-                    val_updates,
-                ),
-            )
-        else:
-            # The out-of-bounds row does not fit the original signed index type.
-            heap = heap.replace(
-                key_store=heap.key_store.at[key_indices].set(
-                    jnp.where(active, key_updates, heap.key_store[key_indices])
-                ),
-                val_store=heap.val_store.at[key_indices].set(
-                    xnp_where(active, val_updates, heap.val_store[key_indices])
-                ),
-            )
+        heap = heap.replace(
+            key_store=heap.key_store.at[key_indices].set(key_updates),
+            val_store=heap.val_store.at[key_indices].set(val_updates),
+        )
+        return heap, y, remaining - 1
 
-        nc = jnp.where(active, y, current_node)
-        nl, nr = _lr(nc)
-        return heap, nc, nl, nr, active
-
-    c = SIZE_DTYPE(0)
-    left, right = _lr(c)
-    var = (heap, c, left, right, jnp.logical_not(empty))
     # After removing the tail, heap_size is the last live zero-based row index.
     live_rows = jnp.asarray(heap.heap_size + 1, dtype=SIZE_DTYPE)
     levels = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(live_rows)).astype(jnp.int32)
-    var = jax.lax.fori_loop(0, levels, lambda _, v: _round(v), var)
+    var = jax.lax.while_loop(_continue, _round, (heap, SIZE_DTYPE(0), levels))
     heap = var[0]
     return heap
 
