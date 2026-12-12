@@ -36,6 +36,50 @@ def _stack_push_jit(stack, items: Xtructurable):
     return stack.replace(val_store=val_store, size=stack.size + num_to_push)
 
 
+@jax.jit
+def _stack_push_bounded_jit(stack, items: Xtructurable, valid: jax.Array):
+    if len(items.shape) != 1:
+        raise ValueError("push_bounded expects a 1D batch")
+    n = items.shape[0]
+    masked = valid.shape == (n,) and valid.dtype == jnp.bool_
+    prefix = valid.ndim == 0 and jnp.issubdtype(valid.dtype, jnp.integer)
+    if not (masked or prefix):
+        raise ValueError("valid must be a batch-aligned boolean vector or an integer count")
+    if not n or not stack.max_size:
+        return stack, SIZE_DTYPE(0)
+
+    if masked:
+        # Invert only the live ranks. Packing after the gather keeps the
+        # unfiltered byte matrix out of the scatter's live inputs.
+        ranks = jnp.cumsum(valid, dtype=jnp.int32)
+        count = ranks[-1].astype(SIZE_DTYPE)
+        src = jnp.arange(n, dtype=jnp.int32)
+        distinct = 2 * n - 1 <= jnp.iinfo(jnp.int32).max
+        dest = jnp.where(valid, ranks - 1, n + src if distinct else n)
+        perm = jnp.zeros_like(src).at[dest].set(src, mode="drop", unique_indices=distinct)
+        items = jax.tree.map(lambda x: x[perm], items)
+    else:
+        count = jnp.minimum(jnp.maximum(valid, 0), SIZE_DTYPE(n)).astype(SIZE_DTYPE)
+
+    written = jnp.minimum(count, SIZE_DTYPE(stack.max_size) - stack.size)
+    # dynamic_update_slice would clamp a partial write backwards over live rows.
+    # Use distinct out-of-range destinations while they fit the index type.
+    offsets = jnp.arange(n, dtype=SIZE_DTYPE)
+    capacity = SIZE_DTYPE(stack.max_size)
+    distinct = stack.max_size + n - 1 <= jnp.iinfo(jnp.int32).max
+    if distinct:
+        targets = offsets + jnp.where(offsets < written, stack.size, capacity)
+    else:
+        targets = jnp.where(offsets < written, stack.size + offsets, capacity)
+    store = stack.val_store.at[targets].set(
+        pack_rows(stack.value_class, items),
+        mode="drop",
+        unique_indices=distinct,
+        indices_are_sorted=True,
+    )
+    return stack.replace(val_store=store, size=stack.size + written), written
+
+
 @partial(jax.jit, static_argnums=(1,))
 def _stack_read_jit(stack, num_items: int):
     # Gather with the legacy index arithmetic (uint32 underflow + clamp on
@@ -109,6 +153,19 @@ class Stack:
             A new Stack instance with the items pushed onto it.
         """
         return _stack_push_jit(self, items)
+
+    def push_bounded(
+        self, items: Xtructurable, valid: jax.Array | int
+    ) -> tuple["Stack", jax.Array]:
+        """Append a masked batch or an integer prefix, returning the stack and rows written.
+
+        A boolean vector selects rows in input order. An integer scalar selects
+        the first that many rows, clipped to the batch length (zero for
+        negative counts). Only available slots are written. Excess rows are
+        dropped without overwriting existing items. The count has the same
+        unsigned dtype as `size`.
+        """
+        return _stack_push_bounded_jit(self, items, jnp.asarray(valid))
 
     def pop(self, num_items: int = 1) -> tuple["Stack", Xtructurable]:
         """
