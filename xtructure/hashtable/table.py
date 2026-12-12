@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import partial
 
 import chex
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
@@ -22,6 +24,7 @@ from .lookup import (
     _hashtable_lookup_jit,
     _lookup_parallel_dispatch,
     _lookup_parallel_with_probe_dispatch,
+    _read_slot_block,
     _resolve_parallel_jit,
 )
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
@@ -209,3 +212,27 @@ class HashTable:
 
     def __getitem__(self, idx: HashIdx) -> Xtructurable:
         return _hashtable_getitem_jit(self, idx)
+
+    def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Xtructurable, ...]:
+        """Read host slot IDs in order, returning individual device values.
+
+        Use this for a variable-length host sequence of known uint32 slots.
+        Repeated slots are preserved. For a device batch use `table[HashIdx(...)]`.
+        """
+        ids = np.asarray(slots)
+        if ids.ndim != 1 or (ids.size and not np.issubdtype(ids.dtype, np.integer)):
+            raise ValueError("Expected a one-dimensional sequence of integer slots")
+        if not ids.size:
+            return ()
+        if ids.size == 1:
+            return (self[HashIdx(index=SIZE_DTYPE(ids[0]))],)
+
+        # Use one compiled shape for all lengths. Never expose the padded rows.
+        width = 8
+        result = []
+        for start in range(0, ids.size, width):
+            block = ids[start : start + width]
+            padded = np.zeros(width, dtype=np.uint32)
+            padded[: block.size] = block
+            result.extend(_read_slot_block(self, padded)[: block.size])
+        return tuple(result)

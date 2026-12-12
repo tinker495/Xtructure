@@ -534,3 +534,10 @@ def _lookup_parallel_with_probe_dispatch(
 @jax.jit
 def _hashtable_getitem_jit(table: Any, idx: HashIdx) -> Xtructurable:
     return table.table[idx.index]
+
+
+@jax.jit
+def _read_slot_block(table: Any, slots: jax.Array) -> tuple[Xtructurable, ...]:
+    # Return scalar device values directly. Slicing a gathered batch on the
+    # host would submit a separate operation for every output again.
+    return tuple(table.table[slot] for slot in slots)
