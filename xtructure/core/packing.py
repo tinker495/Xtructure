@@ -64,6 +64,20 @@ def pack_rows(value_class: Any, items: Xtructurable) -> jnp.ndarray:
     return jnp.concatenate(rows, axis=1)
 
 
+def write_items(
+    value_class: type[Xtructurable], store: jax.Array, start: jax.Array, items: Xtructurable
+) -> tuple[jax.Array, jax.Array]:
+    """Write one item or a 1D batch in one slice and advance the logical cursor."""
+    batch_shape = items.shape
+    if batch_shape == ():
+        items = jax.tree.map(lambda x: x[None], items)
+    else:
+        assert len(batch_shape) == 1, "Batch size must be 1"
+    rows = pack_rows(value_class, items)
+    updated = jax.lax.dynamic_update_slice(store, rows, (start.astype(jnp.int32), jnp.int32(0)))
+    return updated, start + rows.shape[0]
+
+
 def packed_default_store(value_class: Any, max_size: int) -> jnp.ndarray:
     """Packed store of ``max_size`` default rows.
 
@@ -93,3 +107,11 @@ def unpack_rows(value_class: Any, packed: jnp.ndarray) -> Xtructurable:
             ).reshape((batch,) + leaf.inner_shape)
         out.append(arr)
     return jax.tree_util.tree_unflatten(spec.treedef, out)
+
+
+def unpack_items(value_class: type[Xtructurable], rows: jax.Array) -> Xtructurable:
+    """Return a single item for one row, preserving the batch axis otherwise."""
+    items = unpack_rows(value_class, rows)
+    if rows.shape[0] == 1:
+        return jax.tree.map(lambda x: x[0], items)
+    return items
