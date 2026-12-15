@@ -5,7 +5,7 @@ import jax.numpy as jnp
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.packing import pack_rows, packed_default_store, unpack_rows
+from ..core.packing import packed_default_store, unpack_items, write_items
 from ..core.protocol import Xtructurable
 
 
@@ -23,48 +23,28 @@ def _queue_build_jit(max_size: int, value_class: Xtructurable):
 
 @jax.jit
 def _queue_enqueue_jit(queue, items: Xtructurable):
-    batch_size = items.shape
-    if batch_size == ():
-        items = jax.tree_util.tree_map(lambda x: x[None], items)
-        num_to_enqueue = 1
-    else:
-        assert len(batch_size) == 1, "Batch size must be 1"
-        num_to_enqueue = batch_size[0]
-    rows = pack_rows(queue.value_class, items)
-    # One contiguous row write regardless of leaf count: the packed store
-    # keeps the per-call GPU submission count flat (see core/packing.py).
-    val_store = jax.lax.dynamic_update_slice(
-        queue.val_store, rows, (queue.tail.astype(jnp.int32), jnp.int32(0))
+    val_store, tail = write_items(queue.value_class, queue.val_store, queue.tail, items)
+    return queue.replace(val_store=val_store, tail=tail)
+
+
+def _read_items(queue, start: jax.Array, num_items: int) -> Xtructurable:
+    rows = jax.lax.dynamic_slice(
+        queue.val_store,
+        (start.astype(jnp.int32), jnp.int32(0)),
+        (num_items, queue.val_store.shape[1]),
     )
-    new_tail = queue.tail + num_to_enqueue
-    return queue.replace(val_store=val_store, tail=new_tail)
+    return unpack_items(queue.value_class, rows)
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _queue_dequeue_jit(queue, num_items: int = 1):
-    rows = jax.lax.dynamic_slice(
-        queue.val_store,
-        (queue.head.astype(jnp.int32), jnp.int32(0)),
-        (num_items, queue.val_store.shape[1]),
-    )
-    items = unpack_rows(queue.value_class, rows)
-    if num_items == 1:
-        items = jax.tree_util.tree_map(lambda x: x[0], items)
-    new_head = queue.head + num_items
-    return queue.replace(head=new_head), items
+    items = _read_items(queue, queue.head, num_items)
+    return queue.replace(head=queue.head + num_items), items
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _queue_peek_jit(queue, num_items: int = 1):
-    rows = jax.lax.dynamic_slice(
-        queue.val_store,
-        (queue.head.astype(jnp.int32), jnp.int32(0)),
-        (num_items, queue.val_store.shape[1]),
-    )
-    items = unpack_rows(queue.value_class, rows)
-    if num_items == 1:
-        items = jax.tree_util.tree_map(lambda x: x[0], items)
-    return items
+    return _read_items(queue, queue.head, num_items)
 
 
 @jax.jit
@@ -74,11 +54,7 @@ def _queue_clear_jit(queue):
 
 @jax.jit
 def _queue_getitem_jit(queue, idx: int | jax.Array) -> Xtructurable:
-    storage_idx = (queue.head + idx).astype(jnp.int32)
-    rows = jax.lax.dynamic_slice(
-        queue.val_store, (storage_idx, jnp.int32(0)), (1, queue.val_store.shape[1])
-    )
-    return jax.tree_util.tree_map(lambda x: x[0], unpack_rows(queue.value_class, rows))
+    return _read_items(queue, queue.head + idx, 1)
 
 
 @base_dataclass(static_fields=("max_size", "value_class"))

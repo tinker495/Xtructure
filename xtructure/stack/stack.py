@@ -5,7 +5,7 @@ import jax.numpy as jnp
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.packing import pack_rows, packed_default_store, unpack_rows
+from ..core.packing import packed_default_store, unpack_items, write_items
 from ..core.protocol import Xtructurable
 
 
@@ -20,20 +20,8 @@ def _stack_build_jit(max_size: int, value_class: type[Xtructurable]):
 
 @jax.jit
 def _stack_push_jit(stack, items: Xtructurable):
-    batch_size = items.shape
-    if batch_size == ():
-        items = jax.tree_util.tree_map(lambda x: x[None], items)
-        num_to_push = 1
-    else:
-        assert len(batch_size) == 1, "Batch size must be 1"
-        num_to_push = batch_size[0]
-    rows = pack_rows(stack.value_class, items)
-    # One contiguous row write regardless of leaf count: the packed store
-    # keeps the per-call GPU submission count flat (see core/packing.py).
-    val_store = jax.lax.dynamic_update_slice(
-        stack.val_store, rows, (stack.size.astype(jnp.int32), jnp.int32(0))
-    )
-    return stack.replace(val_store=val_store, size=stack.size + num_to_push)
+    val_store, size = write_items(stack.value_class, stack.val_store, stack.size, items)
+    return stack.replace(val_store=val_store, size=size)
 
 
 @partial(jax.jit, static_argnums=(1,))
@@ -45,11 +33,7 @@ def _stack_read_jit(stack, num_items: int):
         indices = (stack.size - 1)[None]
     else:
         indices = stack.size - jnp.arange(num_items, 0, -1)
-    rows = stack.val_store[indices]
-    items = unpack_rows(stack.value_class, rows)
-    if num_items == 1:
-        items = jax.tree_util.tree_map(lambda x: x[0], items)
-    return items
+    return unpack_items(stack.value_class, stack.val_store[indices])
 
 
 @partial(jax.jit, static_argnums=(1,))
@@ -61,7 +45,7 @@ def _stack_pop_jit(stack, num_items: int = 1):
 @jax.jit
 def _stack_getitem_jit(stack, idx: int | jax.Array) -> Xtructurable:
     rows = stack.val_store[jnp.asarray(idx)[None]]
-    return jax.tree_util.tree_map(lambda x: x[0], unpack_rows(stack.value_class, rows))
+    return unpack_items(stack.value_class, rows)
 
 
 @base_dataclass(static_fields=("max_size", "value_class"))
