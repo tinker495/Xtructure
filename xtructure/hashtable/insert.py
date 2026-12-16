@@ -11,10 +11,7 @@ import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.protocol import Xtructurable
-from ..core.xtructure_numpy.array_ops import (
-    _update_array_on_condition,
-    _where_no_broadcast,
-)
+from ..numpy import update_on_condition, where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
     _check_probe_matches_inputs,
@@ -238,7 +235,7 @@ def _hashtable_parallel_insert_internal(
         successful, inputs, unique_indices=True
     )
 
-    new_fingerprints = _update_array_on_condition(
+    new_fingerprints = update_on_condition(
         table.fingerprints,
         flat_indices,
         successful,
@@ -272,29 +269,8 @@ def _commit_resolved_slots(
         table, inputs, steps, idx, updatable, fingerprints
     )
 
-    cond_found = jnp.asarray(found, dtype=jnp.bool_)
-
-    inserted_index = jnp.asarray(inserted_idx.index, dtype=idx.index.dtype)
-    inserted_slot_index = jnp.asarray(inserted_idx.slot_index, dtype=idx.slot_index.dtype)
-    current_index = jnp.asarray(idx.index)
-    current_slot_index = jnp.asarray(idx.slot_index)
-
-    provisional_index = _where_no_broadcast(
-        cond_found,
-        current_index,
-        inserted_index,
-    )
-    provisional_slot_index = _where_no_broadcast(
-        cond_found,
-        current_slot_index,
-        inserted_slot_index,
-    )
-    return (
-        updated_table,
-        inserted,
-        unique_filled & (found | inserted),
-        BucketIdx(index=provisional_index, slot_index=provisional_slot_index),
-    )
+    placed = where_no_broadcast(found, idx, inserted_idx)
+    return updated_table, inserted, unique_filled & (found | inserted), placed
 
 
 @jax.jit
