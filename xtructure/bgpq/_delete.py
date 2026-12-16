@@ -9,7 +9,7 @@ import jax.numpy as jnp
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.xtructure_numpy import stack as xnp_stack
 from ..core.xtructure_numpy import where as xnp_where
-from ._merge import merge_sort_split
+from ._insert import merge_sort_split
 
 
 def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):

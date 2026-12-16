@@ -1,27 +1,85 @@
-"""Insert path for BGPQ."""
+"""BGPQ insertion and the stable block merge shared with deletion."""
 
 from functools import partial
-from typing import Any
+from typing import Any, TypeVar
 
 import chex
 import jax
 import jax.numpy as jnp
 
+from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.protocol import Xtructurable
 from ..core.xtructure_numpy import concatenate as xnp_concatenate
 from ..core.xtructure_numpy import where as xnp_where
 from ..core.xtructure_numpy.dataclass_ops.batch_ops import pad
-from ._backend import merge_array_backend
-from ._merge import merge_sort_split
 
-SORT_STABLE = True  # Use stable sorting to maintain insertion order for equal keys.
+_Value = TypeVar("_Value", bound=Xtructurable)
+_MOSAIC_MIN_ELEMENTS = 512
 
 
-def sort_arrays(k: jax.Array, v: Xtructurable):
-    sorted_k, sorted_idx = jax.lax.sort_key_val(k, jnp.arange(k.shape[0]), is_stable=SORT_STABLE)
-    sorted_v = v[sorted_idx]
-    return sorted_k, sorted_v
+def _use_mosaic(a: jax.Array, b: jax.Array) -> bool:
+    if a.size + b.size < _MOSAIC_MIN_ELEMENTS or a.dtype != b.dtype:
+        return False
+    if a.dtype not in (jnp.float16, jnp.float32):
+        return False
+    if jax.__version_info__ < (0, 12, 1) or target_platform() != "gpu":
+        return False
+
+    from jax.extend import backend
+
+    device = backend.get_default_device()
+    target = jax.sharding.get_abstract_mesh().abstract_device
+    # An offline mesh may name a different GPU than the host used to trace it.
+    if target is not None and target.device_kind != device.device_kind:
+        return False
+    return (
+        device.client.platform_version.startswith("cuda ")
+        and int(device.compute_capability.split(".")[0]) >= 8
+    )
+
+
+@jax.jit
+def merge_sorted_keys(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Preserve A-before-B ties, including +inf padding, on every backend."""
+    size = a.size + b.size
+    if not a.size or not b.size:
+        return jnp.concatenate((a, b)), jnp.arange(size, dtype=jnp.int32)
+    if _use_mosaic(a, b):
+        from ._mosaic import merge_mosaic
+
+        # Inputs can be committed to CPU even when CUDA is the default device.
+        return jax.lax.platform_dependent(a, b, cuda=merge_mosaic, default=_merge_xla)
+    return _merge_xla(a, b)
+
+
+def _merge_xla(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return _stable_order(jnp.concatenate((a, b)))
+
+
+def _stable_order(keys: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return jax.lax.sort_key_val(keys, jnp.arange(keys.size, dtype=jnp.int32), is_stable=True)
+
+
+def sort_arrays(k: jax.Array, v: _Value) -> tuple[jax.Array, _Value]:
+    keys, order = _stable_order(k)
+    return keys, v[order]
+
+
+def merge_arrays(ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value) -> tuple[jax.Array, _Value]:
+    """Keep A before B for equal keys, including +inf padding."""
+    keys, order = merge_sorted_keys(ak, bk)
+    return keys, xnp_concatenate((av, bv), axis=0)[order]
+
+
+@jax.jit
+def merge_sort_split(
+    ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value
+) -> tuple[jax.Array, _Value, jax.Array, _Value]:
+    """Split the merged block at the original width of A."""
+    keys, values = merge_arrays(ak, av, bk, bv)
+    n = ak.shape[0]
+    return keys[:n], values[:n], keys[n:], values[n:]
 
 
 @jax.jit
@@ -41,10 +99,7 @@ def _next(current, target):
 @jax.jit
 def _bgpq_merge_buffer_jit(heap: Any, blockk: jax.Array, blockv: Xtructurable):
     n = int(heap.batch_size)
-    # Concatenate block and buffer
-    sorted_key, sorted_idx = merge_array_backend(blockk, heap.key_buffer)
-    val = xnp_concatenate([blockv, heap.val_buffer], axis=0)
-    val = val[sorted_idx]
+    sorted_key, val = merge_arrays(blockk, blockv, heap.key_buffer, heap.val_buffer)
 
     # Check for active elements (non-infinity)
     n_filled = jnp.sum(jnp.isfinite(sorted_key), dtype=SIZE_DTYPE)
@@ -91,87 +146,106 @@ def _heapify_rounds(branch_size: int) -> int:
 def _bgpq_insert_heapify_internal(
     heap: Any, block_key: jax.Array, block_val: Xtructurable, active: jax.Array
 ):
-    """Sink `block` down the heap when `active`; an exact no-op otherwise.
+    """Sift toward a free leaf or the eviction row. The root was already merged."""
+    full = heap.heap_size >= heap.branch_size - 1
+    last = jnp.where(
+        full, jnp.argmax(heap.key_store[:, -1]).astype(SIZE_DTYPE), heap.heap_size + SIZE_DTYPE(1)
+    )
+    added = active & ~full
 
-    Callers pass the buffer-overflow flag as `active` instead of guarding this
-    function with lax.cond: on GPU the conditional costs a host predicate
-    readback per insert, while the masked rounds below are ~16us of merge work
-    each inside one command buffer.
-    """
-    is_full = heap.heap_size >= (heap.branch_size - 1)
+    # Masking the last write saves a device-to-host check on wide, shallow heaps.
+    # Narrow rows benefit more from skipping the entire merge when no block spills.
+    wide_leaf = heap.branch_size <= 3 and heap.batch_size > 16_384
 
-    # Worst-leaf argmax is a ~branch_size-element reduce; computing it always
-    # and selecting with where is cheaper than a lax.cond host predicate sync.
-    worst_leaf = jnp.argmax(heap.key_store[:, -1]).astype(SIZE_DTYPE)
-    last_node = jnp.where(is_full, worst_leaf, (heap.heap_size + 1).astype(SIZE_DTYPE))
-
-    def insert_heapify(var):
-        """Merge one interior row on the path to the destination."""
-        heap, keys, values, n = var
-        active = jnp.logical_and(active_insert, n < last_node)
-        row_key = heap.key_store[n]
-        row_val = heap.val_store[n]
-        head, hvalues, merged_keys, merged_values = merge_sort_split(row_key, row_val, keys, values)
-        heap = heap.replace(
-            key_store=heap.key_store.at[n].set(jnp.where(active, head, row_key)),
-            val_store=heap.val_store.at[n].set(xnp_where(active, hvalues, row_val)),
+    def sink(_, carry):
+        current, node, keys, values = carry
+        head, head_values, tail, tail_values = merge_sort_split(
+            current.key_store[node], current.val_store[node], keys, values
         )
-        keys = jnp.where(active, merged_keys, keys)
-        values = xnp_where(active, merged_values, values)
-        return heap, keys, values, jnp.where(active, _next(n, last_node), n)
+        if wide_leaf:
+            # A fresh row is all padding. Only an eviction needs the merged head.
+            head = jnp.where(full, head, keys)
+            head_values = xnp_where(full, head_values, values)
 
-    active_insert = active
-    # Root and destination are handled outside this loop. An inactive row has no path.
-    one_based = last_node + SIZE_DTYPE(1)
-    depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(one_based)).astype(jnp.int32)
-    rounds = jnp.where(active_insert, jnp.maximum(depth - 1, 0), 0)
-    var = (heap, block_key, block_val, _next(SIZE_DTYPE(0), last_node))
-    heap, keys, values, _ = jax.lax.fori_loop(0, rounds, lambda _, v: insert_heapify(v), var)
+        def place(store, value):
+            if not wide_leaf:
+                return store.at[node].set(value, mode="drop")
+            rows = jnp.arange(current.branch_size, dtype=SIZE_DTYPE)
+            mask = (active & (rows == node)).reshape(
+                (current.branch_size,) + (1,) * (store.ndim - 1)
+            )
+            return jnp.where(mask, value.astype(store.dtype), store)
 
-    def _update_node(heap, keys, values):
-        # Merge with existing content (handles both Inf for new nodes and values for eviction)
-        row_key = heap.key_store[last_node]
-        row_val = heap.val_store[last_node]
-        head, hvalues, _, _ = merge_sort_split(row_key, row_val, keys, values)
-        new_key_store = heap.key_store.at[last_node].set(jnp.where(active_insert, head, row_key))
-        new_val_store = heap.val_store.at[last_node].set(xnp_where(active_insert, hvalues, row_val))
-        return heap.replace(key_store=new_key_store, val_store=new_val_store)
+        current = current.replace(
+            key_store=place(current.key_store, head),
+            val_store=jax.tree.map(place, current.val_store, head_values),
+        )
+        return current, _next(node, last), tail, tail_values
 
-    # last_node < branch_size always holds: is_full picks an argmax leaf
-    # (< branch_size) and otherwise heap_size <= branch_size - 2 makes
-    # heap_size + 1 <= branch_size - 1. The old lax.cond guard was a pure
-    # host-sync tax on an invariantly-true predicate.
-    heap = _update_node(heap, keys, values)
-
-    # Only increment size if we filled a NEW node (not full)
-    added = jnp.logical_and(active_insert, ~is_full)
+    if wide_leaf:
+        heap, _, _, _ = sink(0, (heap, last, block_key, block_val))
+    else:
+        depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(last + SIZE_DTYPE(1))).astype(
+            jnp.int32
+        )
+        first = jnp.where(last == 0, SIZE_DTYPE(0), _next(SIZE_DTYPE(0), last))
+        count = jnp.where(active, jnp.maximum(depth, 1), 0)
+        heap, _, _, _ = jax.lax.fori_loop(0, count, sink, (heap, first, block_key, block_val))
     return heap, added
 
 
-@jax.jit
-def _bgpq_insert_sorted_jit(heap: Any, block_key: jax.Array, block_val: Xtructurable):
-    # Merge with root node
-    root_key, root_val, block_key, block_val = merge_sort_split(
-        heap.key_store[0], heap.val_store[0], block_key, block_val
-    )
+def _store_insert(heap: Any, block_val: Xtructurable, root: jax.Array, order: jax.Array):
+    n = heap.batch_size
+    # Compose the root and buffer permutations before gathering large payloads.
+    # Sources are the old root, the incoming block, then the n - 1 buffer slots.
+    remainder, tails = merge_sorted_keys(root[n:], heap.key_buffer)
+    sources = jnp.concatenate((order[n:], jnp.arange(2 * n, 3 * n - 1, dtype=jnp.int32)))
+    permutation = sources[tails]
+    count = jnp.sum(jnp.isfinite(remainder), dtype=SIZE_DTYPE)
+    overflow = count >= n
+    start = jnp.where(overflow, n, 0)
+    buffer = jax.lax.dynamic_slice_in_dim(permutation, start, n - 1)
+    candidates = xnp_concatenate((heap.val_store[0], block_val), axis=0)
+    values = xnp_concatenate((candidates, heap.val_buffer), axis=0)
+
+    def update(store, head):
+        if heap.branch_size > 3:
+            return store.at[0].set(head)
+        return jnp.concatenate((head.astype(store.dtype)[None], store[1:]), axis=0)
+
     heap = heap.replace(
-        key_store=heap.key_store.at[0].set(root_key), val_store=heap.val_store.at[0].set(root_val)
+        key_store=update(heap.key_store, root[:n]),
+        val_store=jax.tree.map(update, heap.val_store, candidates[order[:n]]),
+        key_buffer=jax.lax.dynamic_slice_in_dim(remainder, start, n - 1),
+        val_buffer=values[buffer],
+        buffer_size=jnp.where(overflow, count - n, count),
     )
-
-    # Handle buffer overflow
-    heap, block_key, block_val, buffer_overflow = _bgpq_merge_buffer_jit(heap, block_key, block_val)
-
-    # Heapify only when the buffer overflowed; masked instead of lax.cond so the
-    # whole insert stays one command buffer (no host predicate readback).
-    heap, added = _bgpq_insert_heapify_internal(heap, block_key, block_val, buffer_overflow)
-    heap = heap.replace(heap_size=SIZE_DTYPE(heap.heap_size + added.astype(SIZE_DTYPE)))
-    return heap
+    heap, added = _bgpq_insert_heapify_internal(
+        heap, remainder[:n], values[permutation[:n]], overflow
+    )
+    return heap.replace(heap_size=SIZE_DTYPE(heap.heap_size + added))
 
 
 @jax.jit
 def _bgpq_insert_jit(heap: Any, block_key: jax.Array, block_val: Xtructurable):
-    block_key, block_val = sort_arrays(block_key, block_val)
-    return _bgpq_insert_sorted_jit(heap, block_key, block_val)
+    n = heap.batch_size
+    old_root = heap.key_store[0]
+    if 8_192 <= n <= 131_072 and _use_mosaic(old_root, block_key):
+        # Sort only the incoming block. Original positions break ties and keep
+        # the sort in the same GPU command buffer as the subsequent merges.
+        positions = jnp.arange(n, dtype=jnp.int32)
+        keys, order = jax.lax.sort((block_key, positions), num_keys=2, is_stable=False)
+        root, ranks = merge_sorted_keys(old_root, keys)
+        sources = jnp.concatenate((positions, order + n))
+        return _store_insert(heap, block_val, root, sources[ranks])
+
+    # A single stable sort also handles mixed key dtypes and non-CUDA backends.
+    return _store_insert(heap, block_val, *_stable_order(jnp.concatenate((old_root, block_key))))
+
+
+@jax.jit
+def _bgpq_insert_sorted_jit(heap: Any, block_key: jax.Array, block_val: Xtructurable):
+    return _store_insert(heap, block_val, *merge_sorted_keys(heap.key_store[0], block_key))
 
 
 @jax.jit
@@ -265,7 +339,7 @@ def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Xtructu
         w_keys, w_node, w_sinking, w_last = map(window, (keys, node, sinking, last))
         w_vals = jax.tree_util.tree_map(window, vals)
         live = jnp.logical_and(w_sinking, lane <= step)
-        # Idle lanes merge an all-inf block, which takes the merge kernel's copy path.
+        # An all-inf right block leaves the left row first, including tied padding.
         head_key, head_val, tail_key, tail_val = jax.vmap(merge_sort_split)(
             heap.key_store[w_node],
             heap.val_store[w_node],
