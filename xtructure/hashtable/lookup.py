@@ -11,6 +11,7 @@ import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.protocol import Xtructurable
+from ..numpy import where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
     _check_probe_matches_inputs,
@@ -242,10 +243,7 @@ def _hashtable_lookup_parallel_internal(
             index=jnp.where(continue_mask, next_bucket_indices, bucket_indices).astype(SIZE_DTYPE),
             slot_index=jnp.where(continue_mask, SLOT_IDX_DTYPE(0), out_slot),
         )
-        idxs = BucketIdx(
-            index=jnp.where(step_active, updated_idxs.index, idxs.index),
-            slot_index=jnp.where(step_active, updated_idxs.slot_index, idxs.slot_index),
-        )
+        idxs = where_no_broadcast(step_active, updated_idxs, idxs)
 
         active = continue_mask
         return idxs, founds, probes, active
