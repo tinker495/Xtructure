@@ -18,7 +18,11 @@ _Value = TypeVar("_Value", bound=Xtructurable)
 _MOSAIC_MIN_ELEMENTS = 512
 
 
-def _mosaic_available() -> bool:
+def _use_mosaic(a: jax.Array, b: jax.Array) -> bool:
+    if a.size + b.size < _MOSAIC_MIN_ELEMENTS or a.dtype != b.dtype:
+        return False
+    if a.dtype not in (jnp.float16, jnp.float32):
+        return False
     if jax.__version_info__ < (0, 12, 1) or target_platform() != "gpu":
         return False
 
@@ -41,15 +45,15 @@ def merge_sorted_keys(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]
     size = a.size + b.size
     if not a.size or not b.size:
         return jnp.concatenate((a, b)), jnp.arange(size, dtype=jnp.int32)
-    if (
-        size >= _MOSAIC_MIN_ELEMENTS
-        and a.dtype == b.dtype
-        and a.dtype in (jnp.float16, jnp.float32)
-        and _mosaic_available()
-    ):
+    if _use_mosaic(a, b):
         from ._mosaic import merge_mosaic
 
-        return merge_mosaic(a, b)
+        # Inputs can be committed to CPU even when CUDA is the default device.
+        return jax.lax.platform_dependent(a, b, cuda=merge_mosaic, default=_merge_xla)
+    return _merge_xla(a, b)
+
+
+def _merge_xla(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
     return _stable_order(jnp.concatenate((a, b)))
 
 
@@ -162,16 +166,19 @@ def _bgpq_insert_heapify_internal(
             # A fresh row is all padding. Only an eviction needs the merged head.
             head = jnp.where(full, head, keys)
             head_values = xnp_where(full, head_values, values)
-            row = jnp.where(active, node, SIZE_DTYPE(current.branch_size))
-        else:
-            row = node
+
+        def place(store, value):
+            if not wide_leaf:
+                return store.at[node].set(value, mode="drop")
+            rows = jnp.arange(current.branch_size, dtype=SIZE_DTYPE)
+            mask = (active & (rows == node)).reshape(
+                (current.branch_size,) + (1,) * (store.ndim - 1)
+            )
+            return jnp.where(mask, value.astype(store.dtype), store)
+
         current = current.replace(
-            key_store=current.key_store.at[row].set(head, mode="drop"),
-            val_store=jax.tree.map(
-                lambda store, value: store.at[row].set(value, mode="drop"),
-                current.val_store,
-                head_values,
-            ),
+            key_store=place(current.key_store, head),
+            val_store=jax.tree.map(place, current.val_store, head_values),
         )
         return current, _next(node, last), tail, tail_values
 
@@ -221,10 +228,19 @@ def _store_insert(heap: Any, block_val: Xtructurable, root: jax.Array, order: ja
 
 @jax.jit
 def _bgpq_insert_jit(heap: Any, block_key: jax.Array, block_val: Xtructurable):
-    # Sorting the root and unsorted block together preserves the same left-first ties.
-    return _store_insert(
-        heap, block_val, *_stable_order(jnp.concatenate((heap.key_store[0], block_key)))
-    )
+    n = heap.batch_size
+    old_root = heap.key_store[0]
+    if 8_192 <= n <= 131_072 and _use_mosaic(old_root, block_key):
+        # Sort only the incoming block. Original positions break ties and keep
+        # the sort in the same GPU command buffer as the subsequent merges.
+        positions = jnp.arange(n, dtype=jnp.int32)
+        keys, order = jax.lax.sort((block_key, positions), num_keys=2, is_stable=False)
+        root, ranks = merge_sorted_keys(old_root, keys)
+        sources = jnp.concatenate((positions, order + n))
+        return _store_insert(heap, block_val, root, sources[ranks])
+
+    # A single stable sort also handles mixed key dtypes and non-CUDA backends.
+    return _store_insert(heap, block_val, *_stable_order(jnp.concatenate((old_root, block_key))))
 
 
 @jax.jit
