@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Tuple
 
 import jax
 
+from ..core._backend import target_platform
 from .merge_split import merge_arrays_parallel, merge_sort_split_idx
 
-MergeArrayBackend = Callable[[jax.Array, jax.Array], Tuple[jax.Array, jax.Array]]
 PARALLEL_MERGE_MIN_ELEMENTS = 1024
 
 
@@ -23,17 +22,14 @@ def merge_arrays_adaptive(ak: jax.Array, bk: jax.Array) -> Tuple[jax.Array, jax.
     than becoming data-dependent device control flow.
     """
     total_len = ak.shape[0] + bk.shape[0]
-    if total_len < PARALLEL_MERGE_MIN_ELEMENTS:
+    if total_len < PARALLEL_MERGE_MIN_ELEMENTS or target_platform() == "tpu":
         return merge_sort_split_idx(ak, bk)
     return merge_arrays_parallel(ak, bk)
 
 
-merge_array_backend = (
-    merge_sort_split_idx if jax.default_backend() == "tpu" else merge_arrays_adaptive
-)
+merge_array_backend = merge_arrays_adaptive
 
 __all__ = [
-    "MergeArrayBackend",
     "PARALLEL_MERGE_MIN_ELEMENTS",
     "merge_array_backend",
     "merge_arrays_adaptive",

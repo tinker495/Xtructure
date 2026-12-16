@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from ..core._backend import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.hash import hash_fast_uint32ed, hash_fast_uint32ed_batched
 from ..core.protocol import Xtructurable
@@ -170,8 +171,8 @@ def _compute_unique_mask_from_uint32eds(
     # Smaller shapes lost the saved scans to branch overhead on the GPU gate.
     use_singleton_shortcut = (
         unique_key is None
-        and jax.default_backend() == "gpu"
         and (batch_len >= 8192 or (batch_len >= 4096 and uint32eds.shape[1] >= 8))
+        and target_platform() == "gpu"
     )
     if use_singleton_shortcut:
 
