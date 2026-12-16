@@ -47,20 +47,31 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
             buffer_size=jnp.where(empty, SIZE_DTYPE(0), heap.buffer_size),
         )
 
-    def refill():
-        return place(*merge_sort_split(last_key, last_val, heap.key_buffer, heap.val_buffer))
+    # Removing one row leaves at most branch_size - 1 live rows. For short, narrow
+    # heaps keep the remaining levels in one command instead of checking each trip.
+    levels = max((heap.branch_size - 1).bit_length() - 1, 0)
+    unroll = levels <= 3 and heap.batch_size <= 4096
 
-    if heap.branch_size <= 3:
-        # An empty buffer is all +inf and follows the tail even on ties. Only a
-        # populated buffer needs a second placement, starting from the original tail.
-        moved = place(last_key, last_val, heap.key_buffer, heap.val_buffer)
-        return jax.lax.fori_loop(
-            0, (heap.buffer_size > 0).astype(jnp.int32), lambda _, unused: refill(), moved
-        )
+    def restore():
+        moved = place(*merge_sort_split(last_key, last_val, heap.key_buffer, heap.val_buffer))
+        if heap.branch_size <= 3:
+            return moved
+        return _sift_down(moved, empty, levels if unroll else None)
 
-    # A separate check for an empty buffer would add a host read to every deep sift.
-    heap = refill()
+    if heap.branch_size > 3 and not unroll:
+        # Avoid an extra predicate read on deep paths.
+        return restore()
 
+    # The buffer follows the tail even on ties when it contains only +inf.
+    # A populated buffer must be merged with the original tail before any sift.
+    moved = place(last_key, last_val, heap.key_buffer, heap.val_buffer)
+    needs_work = heap.buffer_size > 0
+    if heap.branch_size > 3:
+        needs_work |= heap.heap_size > 0
+    return jax.lax.fori_loop(0, needs_work.astype(jnp.int32), lambda _, unused: restore(), moved)
+
+
+def _sift_down(heap: Any, empty: chex.Array, static_levels: int | None):
     def _lr(n):
         """Get left and right child indices"""
         left_child = n * 2 + 1
@@ -127,6 +138,11 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
     c = SIZE_DTYPE(0)
     left, right = _lr(c)
     var = (heap, c, left, right, jnp.logical_not(empty))
+    if static_levels is not None:
+        for _ in range(static_levels):
+            var = _round(var)
+        return var[0]
+
     # After removing the tail, heap_size is the last live zero-based row index.
     live_rows = jnp.asarray(heap.heap_size + 1, dtype=SIZE_DTYPE)
     levels = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(live_rows)).astype(jnp.int32)
