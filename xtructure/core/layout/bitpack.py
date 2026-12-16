@@ -316,21 +316,19 @@ def pack_field(
             f"got {arr.shape[len(batch_shape) :]}."
         )
 
-    expected_packed_len = packed_layout.packed_byte_count
-    flat = arr.reshape((int(np.prod(batch_shape)),) + unpacked_shape)
-    packed_flat = _pack_rows_device(flat, packed_bits)
-    return packed_flat.reshape(batch_shape + (expected_packed_len,)).astype(jnp.uint8)
+    return _pack_rows_device(arr, packed_bits, batch_shape + (packed_layout.packed_byte_count,))
 
 
-@functools.partial(jax.jit, static_argnames=("packed_bits",))
-def _pack_rows_device(flat: chex.Array, packed_bits: int) -> chex.Array:
-    """Pack `(rows, *unpacked_shape)` with one dispatch.
-
-    `to_uint8` is a Python-unrolled chain of shifts/ors; called eagerly (e.g. by
-    `State.from_unpacked` while a benchmark builds its samples) every op was its own
-    dispatch — ~30-40 ms per Rubik state. Inside an outer jit this is inlined.
-    """
-    return jax.vmap(lambda row: to_uint8(row, active_bits=packed_bits))(flat)
+@functools.partial(jax.jit, static_argnames=("packed_bits", "packed_shape"))
+def _pack_rows_device(
+    values: chex.Array, packed_bits: int, packed_shape: tuple[int, ...]
+) -> chex.Array:
+    """Keep both reshapes inside the pack dispatch for eager callers."""
+    batch_shape = packed_shape[:-1]
+    # An explicit row count also handles empty intrinsic dimensions.
+    flat = values.reshape((int(np.prod(batch_shape)),) + values.shape[len(batch_shape) :])
+    packed = jax.vmap(lambda row: to_uint8(row, active_bits=packed_bits))(flat)
+    return packed.reshape(packed_shape).astype(jnp.uint8)
 
 
 def _unpack_rows_host(
