@@ -5,7 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from ..core._backend import target_platform
+from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.hash import hash_fast_uint32ed, hash_fast_uint32ed_batched
 from ..core.protocol import Xtructurable
@@ -161,45 +161,14 @@ def _compute_unique_mask_from_uint32eds(
     new_group = jnp.concatenate([jnp.array([True]), sorted_hash[1:] != sorted_hash[:-1]])
     has_multi_filled_group = jnp.any(~new_group[1:] & (sorted_filled[1:] | sorted_filled[:-1]))
 
-    def group_ids():
+    def group_ids() -> jax.Array:
         # If padding shares UINT32_MAX with a live hash, at least two positions
         # share a sort key, so all live dense ids are strictly below batch_len-1.
         dense = jnp.cumsum(new_group.astype(jnp.int32)) - 1
         gids = jnp.where(sorted_filled, dense, batch_len - 1)
         return jnp.zeros((batch_len,), dtype=jnp.int32).at[sorted_idx].set(gids)
 
-    # Smaller shapes lost the saved scans to branch overhead on the GPU gate.
-    use_singleton_shortcut = (
-        unique_key is None
-        and (batch_len >= 8192 or (batch_len >= 4096 and uint32eds.shape[1] >= 8))
-        and target_platform() == "gpu"
-    )
-    if use_singleton_shortcut:
-
-        def _grouped_result() -> tuple[jax.Array, jax.Array]:
-            inverse_fast = group_ids()
-            first_member = (
-                jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inverse_fast].min(indices)
-            )
-            rep_rows = uint32eds[first_member[inverse_fast]]
-            row_matches_rep = jnp.all(uint32eds == rep_rows, axis=1)
-            hash_collision = jnp.any(jnp.logical_and(filled, jnp.logical_not(row_matches_rep)))
-            inverse = jax.lax.cond(
-                hash_collision,
-                lambda: _unique_groups_exact(uint32eds, filled),
-                lambda: inverse_fast,
-            )
-            return _unique_mask_from_group_ids(inverse, filled, unique_key)
-
-        return jax.lax.cond(
-            has_multi_filled_group,
-            _grouped_result,
-            lambda: (filled, jnp.where(filled, indices, 0)),
-        )
-
-    inverse_fast = group_ids()
-
-    def _verified_inverse() -> jax.Array:
+    def verified_group_ids(inverse_fast: jax.Array) -> jax.Array:
         first_member = (
             jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inverse_fast].min(indices)
         )
@@ -212,7 +181,24 @@ def _compute_unique_mask_from_uint32eds(
             lambda: inverse_fast,
         )
 
-    inverse = jax.lax.cond(has_multi_filled_group, _verified_inverse, lambda: inverse_fast)
+    # Smaller shapes lost the saved scans to branch overhead on the GPU gate.
+    use_singleton_shortcut = (
+        unique_key is None
+        and (batch_len >= 8192 or (batch_len >= 4096 and word_count >= 8))
+        and target_platform() == "gpu"
+    )
+    if use_singleton_shortcut:
+
+        def _grouped_result() -> tuple[jax.Array, jax.Array]:
+            return _unique_mask_from_group_ids(verified_group_ids(group_ids()), filled, None)
+
+        return jax.lax.cond(
+            has_multi_filled_group,
+            _grouped_result,
+            lambda: (filled, jnp.where(filled, indices, 0)),
+        )
+
+    inverse = jax.lax.cond(has_multi_filled_group, verified_group_ids, lambda ids: ids, group_ids())
     return _unique_mask_from_group_ids(inverse, filled, unique_key)
 
 

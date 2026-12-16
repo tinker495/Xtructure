@@ -2,7 +2,7 @@
 
 import jax
 
-from ..core._backend import target_platform
+from ..core import target_platform
 from .merge_split import merge_arrays_parallel, merge_sort_split_idx
 
 PARALLEL_MERGE_MIN_ELEMENTS = 1024
