@@ -10,6 +10,7 @@ Welcome to Xtructure's documentation!
    core_concepts
    layout_flexibility
    xnp
+   offline_tpu
 
 .. toctree::
    :maxdepth: 2
