@@ -13,43 +13,53 @@ from ._merge import merge_sort_split
 
 
 def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
-    """Pop the root row and restore the heap property.
-
-    `empty` (heap_size == 0) used to select a separate lax.cond branch that
-    refilled the root from the buffer; on GPU that conditional is a host
-    predicate readback plus pass-through copies of the whole store. Instead
-    the empty case merges an all-inf "last node" with the buffer, which yields
-    the same root keys / cleared buffer, and the sift-down rounds stay masked.
-    """
-    last = jnp.where(empty, SIZE_DTYPE(0), heap.heap_size)
-    heap = heap.replace(
-        heap_size=jnp.where(empty, SIZE_DTYPE(0), SIZE_DTYPE(heap.heap_size - 1)),
-    )
-
-    # Move last node to root and clear last position
+    """Pop the root, using an all-inf tail when the root was the only live row."""
+    last = heap.heap_size
+    heap = heap.replace(heap_size=jnp.where(empty, SIZE_DTYPE(0), last - SIZE_DTYPE(1)))
     inf_row = jnp.full_like(heap.key_store[0], jnp.inf)
     last_key = jnp.where(empty, inf_row, heap.key_store[last])
     last_val = heap.val_store[last]
-    # Order these reads before `.at[last].set(inf_row)` below (else XLA copies the key store).
+    # Read the tail before clearing its row so XLA need not copy the store.
     last_key, last_val, heap = jax.lax.optimization_barrier((last_key, last_val, heap))
 
-    root_key, root_val, key_buffer, val_buffer = merge_sort_split(
-        last_key, last_val, heap.key_buffer, heap.val_buffer
-    )
-    # The buffer is drained into the root when the heap was empty.
-    heap = heap.replace(
-        key_buffer=key_buffer,
-        val_buffer=val_buffer,
-        buffer_size=jnp.where(empty, SIZE_DTYPE(0), heap.buffer_size),
-    )
+    def place(keys, values, key_buffer, val_buffer):
+        if heap.branch_size == 3:
+            # Only the left child can survive. A stable merge with the cleared right
+            # child would leave every key and payload in place, including padding.
+            left = jnp.where(heap.heap_size > 0, heap.key_store[1], inf_row)
+            head, head_values, child, child_values = merge_sort_split(
+                keys.astype(heap.key_store.dtype),
+                jax.tree.map(lambda v, s: v.astype(s.dtype), values, heap.val_store),
+                left,
+                heap.val_store[1],
+            )
+            key_store = jnp.stack((head, child, inf_row))
+            val_store = xnp_stack((head_values, child_values, heap.val_store[2]), axis=0)
+        else:
+            # For a single live row both writes target the root. Refill it last.
+            key_store = heap.key_store.at[last].set(inf_row).at[0].set(keys)
+            val_store = heap.val_store.at[0].set(values)
+        return heap.replace(
+            key_store=key_store,
+            val_store=val_store,
+            key_buffer=key_buffer,
+            val_buffer=val_buffer,
+            buffer_size=jnp.where(empty, SIZE_DTYPE(0), heap.buffer_size),
+        )
 
-    # last != 0 whenever the heap was non-empty; when empty both writes hit row 0
-    # and the root write below wins.
-    key_store = heap.key_store.at[last].set(inf_row)
-    heap = heap.replace(
-        key_store=key_store.at[0].set(root_key),
-        val_store=heap.val_store.at[0].set(root_val),
-    )
+    def refill():
+        return place(*merge_sort_split(last_key, last_val, heap.key_buffer, heap.val_buffer))
+
+    if heap.branch_size <= 3:
+        # An empty buffer is all +inf and follows the tail even on ties. Only a
+        # populated buffer needs a second placement, starting from the original tail.
+        moved = place(last_key, last_val, heap.key_buffer, heap.val_buffer)
+        return jax.lax.fori_loop(
+            0, (heap.buffer_size > 0).astype(jnp.int32), lambda _, unused: refill(), moved
+        )
+
+    # A separate check for an empty buffer would add a host read to every deep sift.
+    heap = refill()
 
     def _lr(n):
         """Get left and right child indices"""
