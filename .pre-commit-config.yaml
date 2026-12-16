@@ -18,6 +18,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: xtructure-seams
+        name: Check Xtructure package boundaries
+        entry: python3 .github/scripts/check_seam_leaks.py
+        language: system
+        pass_filenames: false
+        files: ^(xtructure(_benchmarks)?/.*\.py|\.github/scripts/check_seam_leaks\.py)$
       - id: uv-lock-check
         name: Verify uv.lock matches pyproject.toml
         entry: uv lock --check

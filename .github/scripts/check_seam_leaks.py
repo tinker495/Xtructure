@@ -7,6 +7,7 @@ import argparse
 import ast
 import json
 from dataclasses import dataclass
+from importlib.util import resolve_name
 from pathlib import Path
 from typing import Iterable
 
@@ -107,13 +108,50 @@ def _is_submodule(root: Path, dotted_name: str) -> bool:
     return target.is_dir() or target.with_suffix(".py").is_file()
 
 
+def _private_modules(root: Path, package: str, node: ast.Import | ast.ImportFrom) -> Iterable[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if _has_private_segment(alias.name):
+                yield alias.name
+        return
+
+    try:
+        module = resolve_name("." * node.level + (node.module or ""), package)
+    except ImportError:
+        # A relative import beyond the source root has no local module owner.
+        return
+    if _has_private_segment(module):
+        yield module
+        return
+    # A from-import can name either a submodule or a symbol in a public module.
+    for alias in node.names:
+        if _is_private_name(alias.name) and _is_submodule(root, f"{module}.{alias.name}"):
+            yield f"{module}.{alias.name}"
+
+
 def check_file_for_leaks(root: Path, path: Path, source_top: str) -> list[SeamViolation]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
     rel_path = _display_path(root, path)
     violations: list[SeamViolation] = []
 
+    package = ".".join(Path(rel_path).parent.parts)
+    owner = package.split(".")[:2]
     for node in ast.walk(tree):
+        if source_top == "xtructure" and isinstance(node, (ast.Import, ast.ImportFrom)):
+            for target in _private_modules(root, package, node):
+                parts = target.split(".")
+                if parts[0] == "xtructure" and parts[:2] != owner:
+                    violations.append(
+                        SeamViolation(
+                            path=rel_path,
+                            lineno=node.lineno,
+                            kind="private-cross-package-import",
+                            raw_import=(ast.get_source_segment(source, node) or "").strip(),
+                            reason=f"Private module `{target}`; use the owning package's public API.",
+                        )
+                    )
+
         if isinstance(node, ast.Import):
             raw = (ast.get_source_segment(source, node) or "").strip()
             for alias in node.names:
