@@ -31,7 +31,11 @@ from xtructure.core.layout.traversal import (
     iter_leaf_values,
 )
 from xtructure.core.layout.type_layout import get_type_layout
-from xtructure.core.layout.types import AggregateBitpackReason, AggregateLeafLayout
+from xtructure.core.layout.types import (
+    AggregateBitpackReason,
+    AggregateLeafLayout,
+    AggregateStorage,
+)
 from xtructure.core.protocol import Xtructurable
 
 from .bits import _extract_bits, _insert_bits
@@ -58,9 +62,10 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
 
     Packed = type(
         packed_name,
-        (Xtructurable,),
+        (AggregateStorage, Xtructurable),
         {
             "__module__": cls.__module__,
+            "_aggregate_layout": aggregate,
             "__annotations__": {
                 "words": FieldDescriptor.tensor(
                     dtype=jnp.uint32, shape=(stored_words_len,), fill_value=0
