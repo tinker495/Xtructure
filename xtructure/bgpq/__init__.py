@@ -1,3 +1,1 @@
-from .bgpq import BGPQ
-
-__all__ = ["BGPQ"]
+"""Batched GPU Priority Queue data structures and helpers."""

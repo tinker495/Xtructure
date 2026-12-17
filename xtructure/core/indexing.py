@@ -6,6 +6,8 @@ import jax.numpy as jnp
 
 from xtructure.core.layout.types import AdapterFieldPlan
 
+from .array_ops import _update_array_on_condition
+
 T = TypeVar("T")
 
 
@@ -31,8 +33,6 @@ def _compile_field_setter(
     - ``'set_as_condition'`` branches on ``field_kind`` (nested → recursive
       ``set_as_condition``, primitive → ``_UOC``) and returns ``_compiled_condition_set``.
     """
-    from .xtructure_numpy.array_ops import _update_array_on_condition
-
     if mode == "set":
         fn_name = "_compiled_set"
         signature = "def _compiled_set(obj_instance, indices, values_to_set):"
