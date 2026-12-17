@@ -127,39 +127,38 @@ def pack_rows(value_class: type[Xtructurable], items: Xtructurable) -> jax.Array
     return jnp.concatenate(rows, axis=1)
 
 
-def _coordinates(store: jax.Array, indices: jax.Array, width: int) -> jax.Array:
-    if store.ndim == 1:
-        return (indices * width)[:, None]
-    return jnp.stack((indices // _GROUP_ROWS, (indices % _GROUP_ROWS) * width), axis=1)
-
-
 def _scatter_rows(
     store: jax.Array, indices: jax.Array, rows: jax.Array, *, unique_indices: bool = False
 ) -> jax.Array:
-    return jax.lax.scatter(
-        store,
-        _coordinates(store, indices, rows.shape[1]),
-        rows,
-        jax.lax.ScatterDimensionNumbers(
-            update_window_dims=(1,),
-            inserted_window_dims=() if store.ndim == 1 else (0,),
-            scatter_dims_to_operand_dims=tuple(range(store.ndim)),
-        ),
-        unique_indices=unique_indices,
-        mode="drop",
+    # A whole-row scatter lowers to a sequential loop on TPU. Broadcast byte
+    # offsets so the update stays parallel without allocating an index per leaf.
+    width = rows.shape[1]
+    offsets = jnp.arange(width, dtype=jnp.int32)
+    row = indices[:, None]
+    if store.ndim == 1:
+        coords = (row * width + offsets,)
+    else:
+        coords = row // _GROUP_ROWS, (row % _GROUP_ROWS) * width + offsets
+    return store.at[coords].set(
+        rows, mode="drop", unique_indices=unique_indices, wrap_negative_indices=False
     )
 
 
-def _gather_rows(store: jax.Array, indices: jax.Array, width: int) -> jax.Array:
-    return jax.lax.gather(
-        store,
-        _coordinates(store, indices, width),
-        jax.lax.GatherDimensionNumbers(
-            offset_dims=(1,),
-            collapsed_slice_dims=() if store.ndim == 1 else (0,),
-            start_index_map=tuple(range(store.ndim)),
-        ),
-        slice_sizes=(width,) if store.ndim == 1 else (1, width),
+def _row_window(store: jax.Array, start: jax.Array, count: int, width: int) -> jax.Array:
+    """Read contiguous rows without materializing a tiled copy of the full store."""
+    if store.ndim == 1:
+        data = jax.lax.dynamic_slice(
+            store, (start * width,), (count * width,), allow_negative_indices=False
+        )
+        return data.reshape(count, width)
+
+    # Even an unaligned first row must leave room for the complete window.
+    groups = min(store.shape[0], 1 + (count + _GROUP_ROWS - 2) // _GROUP_ROWS)
+    first = jnp.minimum(start // _GROUP_ROWS, store.shape[0] - groups)
+    block = jax.lax.dynamic_slice_in_dim(store, first, groups, allow_negative_indices=False)
+    rows = block[:, : _GROUP_ROWS * width].reshape(groups * _GROUP_ROWS, width)
+    return jax.lax.dynamic_slice_in_dim(
+        rows, start - first * _GROUP_ROWS, count, allow_negative_indices=False
     )
 
 
@@ -168,12 +167,7 @@ def _read_raw_window(
 ) -> jax.Array:
     if store.shape == (capacity, width):
         return jax.lax.dynamic_slice(store, (start, jnp.int32(0)), (count, width))
-    if store.ndim == 1:
-        data = jax.lax.dynamic_slice(
-            store, (start * width,), (count * width,), allow_negative_indices=False
-        )
-        return data.reshape(count, width)
-    return _gather_rows(store, start + jnp.arange(count, dtype=jnp.int32), width)
+    return _row_window(store, start, count, width)
 
 
 def _normalize_valid(
@@ -376,8 +370,10 @@ def packed_default_store(value_class: Any, max_size: int) -> jnp.ndarray:
     if not 0 <= max_size <= _MAX_INDEX or width > _MAX_INDEX:
         raise ValueError("Capacity and row width must fit in int32")
     row = pack_rows(value_class, value_class.default((1,))).reshape(width)
-    # Keep whole-row slices for wide rows when the matrix is small or lane-aligned.
-    if width >= _WIDE_ROW_BYTES and (
+    # Aligned short rows fit without tile padding. Wider, unaligned matrices
+    # can trigger a full-store copy, even with an aligned number of rows.
+    aligned = 0 < width <= 32 and width % 8 == 0 and max_size % _GROUP_ROWS == 0
+    if (aligned or width >= _WIDE_ROW_BYTES) and (
         width % _WIDE_ROW_BYTES == 0 or max_size * width <= _MAX_MATRIX_BYTES
     ):
         return jnp.broadcast_to(row, (max_size, width))
