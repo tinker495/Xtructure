@@ -1,14 +1,8 @@
-"""Byte-packing of Xtructurable batches into single row-major uint8 buffers.
+"""Row-major packing for Queue and Stack.
 
-Linear containers (Queue, Stack) pay one GPU kernel per pytree leaf for
-every functional update; on submission-latency-bound hosts (e.g. WSL2) that
-per-leaf kernel count — not kernel time — dominates op wall time. Packing a
-value batch into one ``uint8[batch, row_bytes]`` buffer collapses the
-update to a single leaf write regardless of leaf count.
-
-Round-tripping is bit-exact: every leaf is bitcast (never converted) to
-bytes, except bool leaves which are widened to uint8 (0/1) and narrowed
-back, which is also exact.
+The store has one leaf so a functional update does not launch a kernel for
+each value field. Read and write byte windows directly: reshaping the entire
+store into short rows can force a second, tile-padded allocation.
 """
 
 from __future__ import annotations
@@ -25,6 +19,12 @@ from .layout import get_type_layout
 from .protocol import Xtructurable
 
 _MAX_INDEX = int(np.iinfo(np.int32).max)
+_GROUP_ROWS = 128
+_WIDE_ROW_BYTES = 128
+# Large, unaligned matrices can require a full-store copy for gathers and scatters.
+_MAX_MATRIX_BYTES = 64 * 1024 * 1024
+# Break power-of-two strides to avoid a second full-store copy during tiling.
+_GROUP_PADDING = 8
 
 
 class _LeafSpec(NamedTuple):
@@ -127,6 +127,55 @@ def pack_rows(value_class: type[Xtructurable], items: Xtructurable) -> jax.Array
     return jnp.concatenate(rows, axis=1)
 
 
+def _coordinates(store: jax.Array, indices: jax.Array, width: int) -> jax.Array:
+    if store.ndim == 1:
+        return (indices * width)[:, None]
+    return jnp.stack((indices // _GROUP_ROWS, (indices % _GROUP_ROWS) * width), axis=1)
+
+
+def _scatter_rows(
+    store: jax.Array, indices: jax.Array, rows: jax.Array, *, unique_indices: bool = False
+) -> jax.Array:
+    return jax.lax.scatter(
+        store,
+        _coordinates(store, indices, rows.shape[1]),
+        rows,
+        jax.lax.ScatterDimensionNumbers(
+            update_window_dims=(1,),
+            inserted_window_dims=() if store.ndim == 1 else (0,),
+            scatter_dims_to_operand_dims=tuple(range(store.ndim)),
+        ),
+        unique_indices=unique_indices,
+        mode="drop",
+    )
+
+
+def _gather_rows(store: jax.Array, indices: jax.Array, width: int) -> jax.Array:
+    return jax.lax.gather(
+        store,
+        _coordinates(store, indices, width),
+        jax.lax.GatherDimensionNumbers(
+            offset_dims=(1,),
+            collapsed_slice_dims=() if store.ndim == 1 else (0,),
+            start_index_map=tuple(range(store.ndim)),
+        ),
+        slice_sizes=(width,) if store.ndim == 1 else (1, width),
+    )
+
+
+def _read_raw_window(
+    store: jax.Array, capacity: int, start: jax.Array, count: int, width: int
+) -> jax.Array:
+    if store.shape == (capacity, width):
+        return jax.lax.dynamic_slice(store, (start, jnp.int32(0)), (count, width))
+    if store.ndim == 1:
+        data = jax.lax.dynamic_slice(
+            store, (start * width,), (count * width,), allow_negative_indices=False
+        )
+        return data.reshape(count, width)
+    return _gather_rows(store, start + jnp.arange(count, dtype=jnp.int32), width)
+
+
 def _normalize_valid(
     items: Xtructurable, batch: int, valid: int | jax.Array | None
 ) -> jax.Array | None:
@@ -180,25 +229,26 @@ def _write_items_jit(
     rows = pack_rows(type(items), items)
     base = jnp.minimum(start, SIZE_DTYPE(capacity)).astype(jnp.int32)
     free = capacity - base
+    width = rows.shape[1]
+    is_2d = store.shape == (capacity, width)
+
     if valid is None:
         if rows.shape[0] > capacity:
             rows = rows[:capacity]
         count = rows.shape[0]
         written = jnp.minimum(jnp.int32(count), free)
         rank = jnp.arange(count, dtype=jnp.int32)
-        unique = capacity <= _MAX_INDEX - count
-        oob = capacity + rank if unique else capacity
-        target = jnp.where(rank < written, base + rank, oob)
-        is_sorted = unique
+        active = rank < written
+        dst = base + rank
+        is_sorted_hint = True
     elif valid.ndim:
         count = rows.shape[0]
         prefix = jnp.cumsum(valid, dtype=jnp.int32)
         written = jnp.minimum(prefix[-1], free)
         rank = jnp.arange(count, dtype=jnp.int32)
-        unique = capacity <= _MAX_INDEX - count
-        oob = capacity + rank if unique else capacity
-        target = jnp.where(valid & (prefix <= written), base + (prefix - 1), oob)
-        is_sorted = False
+        active = valid & (prefix <= written)
+        dst = base + (prefix - 1)
+        is_sorted_hint = False
     else:
         if rows.shape[0] > capacity:
             rows = rows[:capacity]
@@ -207,16 +257,26 @@ def _write_items_jit(
         clipped = jnp.clip(valid, valid.dtype.type(0), valid.dtype.type(limit))
         written = jnp.minimum(clipped.astype(jnp.int32), free)
         rank = jnp.arange(count, dtype=jnp.int32)
-        unique = capacity <= _MAX_INDEX - count
-        oob = capacity + rank if unique else capacity
-        target = jnp.where(rank < written, base + rank, oob)
-        is_sorted = unique
+        active = rank < written
+        dst = base + rank
+        is_sorted_hint = True
 
     # A dynamic_update_slice would clamp an overflowing start backwards and overwrite
     # live rows; unique drop-scatter preserves earlier slots at near-slice cost.
-    updated = store.at[target].set(
-        rows, mode="drop", unique_indices=unique, indices_are_sorted=is_sorted
-    )
+    if is_2d:
+        unique = capacity <= _MAX_INDEX - count
+        oob = capacity + rank if unique else capacity
+        target = jnp.where(active, dst, oob)
+        updated = store.at[target].set(
+            rows, mode="drop", unique_indices=unique, indices_are_sorted=unique and is_sorted_hint
+        )
+    else:
+        # Distinct negative row indices keep dropped rows strictly out-of-bounds
+        # (including unused group tail slots) and unique without int32 overflow.
+        unique = width == 0 or store.ndim == 2 or count <= _MAX_INDEX // width
+        oob = -(rank + 1) if unique else jnp.int32(-1)
+        target = jnp.where(active, dst, oob)
+        updated = _scatter_rows(store, target, rows, unique_indices=unique)
     return updated, (base + written).astype(SIZE_DTYPE)
 
 
@@ -243,7 +303,7 @@ def read_items(
     read_n = min(num_items, capacity)
     if may_exceed_end:
         first = jnp.minimum(start, capacity - read_n)
-        window = jax.lax.dynamic_slice(store, (first, jnp.int32(0)), (read_n, width))
+        window = _read_raw_window(store, capacity, first, read_n, width)
         if read_n > 1:
             shift = start - first
             idx = jnp.arange(read_n, dtype=jnp.int32)
@@ -251,7 +311,7 @@ def read_items(
         else:
             rows = window
     else:
-        rows = jax.lax.dynamic_slice(store, (start, jnp.int32(0)), (read_n, width))
+        rows = _read_raw_window(store, capacity, start, read_n, width)
 
     mask = (jnp.arange(read_n, dtype=jnp.int32) < valid_count)[:, None]
     rows = jnp.where(mask, rows, default_val)
@@ -312,10 +372,24 @@ def packed_default_store(value_class: Any, max_size: int) -> jnp.ndarray:
     unpacked store, its bitcast copies, and the concat output at once,
     which OOMs multi-GiB stores (observed on IDA* trail-bearing stacks).
     """
-    if not 0 <= max_size <= _MAX_INDEX:
-        raise ValueError("Capacity must fit in non-negative int32")
-    row = pack_rows(value_class, value_class.default((1,)))
-    return jnp.tile(row, (max_size, 1))
+    width = row_spec(value_class).row_bytes
+    if not 0 <= max_size <= _MAX_INDEX or width > _MAX_INDEX:
+        raise ValueError("Capacity and row width must fit in int32")
+    row = pack_rows(value_class, value_class.default((1,))).reshape(width)
+    # Keep whole-row slices for wide rows when the matrix is small or lane-aligned.
+    if width >= _WIDE_ROW_BYTES and (
+        width % _WIDE_ROW_BYTES == 0 or max_size * width <= _MAX_MATRIX_BYTES
+    ):
+        return jnp.broadcast_to(row, (max_size, width))
+    if max_size * width <= _MAX_INDEX:
+        return jnp.tile(row, max_size)
+    # Keep *each* coordinate representable without enabling process-wide x64.
+    stride = _GROUP_ROWS * width + _GROUP_PADDING
+    if stride > _MAX_INDEX:
+        raise ValueError("Grouped row stride must fit in int32")
+    groups = (max_size + _GROUP_ROWS - 1) // _GROUP_ROWS
+    group = jnp.pad(jnp.tile(row, _GROUP_ROWS), (0, _GROUP_PADDING))
+    return jnp.broadcast_to(group, (groups, stride))
 
 
 def unpack_rows(value_class: Any, packed: jnp.ndarray) -> Xtructurable:

@@ -59,6 +59,10 @@ print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
 
 ## Key `Queue` Details
 
+`val_store` is an opaque byte buffer. Its shape depends on capacity and row width
+and can change across versions. Use `enqueue`, `dequeue`, `peek`, and indexing
+for row access, and rebuild live containers when upgrading.
+
 *   **FIFO Principle**: The first element added to the queue will be the first one to be removed.
 *   **Bounded Invariant**: All operations maintain `0 <= head <= tail <= max_size`. Dequeued slots are unavailable until `clear()`. Writes beyond `max_size - tail` are dropped without overwriting live rows; reads beyond `size` return prefix-aligned live items with `value_class.default()` in out-of-range tail slots.
 *   **API Style**: The methods (`enqueue`, `dequeue`, `clear`) modify the queue's state and return the modified instance, allowing for a chained, functional-style usage pattern.

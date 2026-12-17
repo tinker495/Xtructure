@@ -54,6 +54,10 @@ print(f"Stack size after clearing: {stack.size}")
 
 ## Key `Stack` Details
 
+`val_store` is an opaque byte buffer. Its shape depends on capacity and row width
+and can change across versions. Use `push`, `pop`, `peek`, and indexing for row
+access, and rebuild live containers when upgrading.
+
 *   **LIFO Principle**: The last element added to the stack will be the first one to be removed.
 *   **Bounded Invariant**: All operations maintain `0 <= size <= max_size`. Writes beyond `max_size - size` are dropped without overwriting live rows; reads beyond `size` never underflow `size` and return prefix-aligned live items with `value_class.default()` in out-of-range tail slots.
 *   **API Style**: The methods (`push`, `pop`, `clear`) modify the stack's state and return the modified instance, allowing for a chained, functional-style usage pattern.
