@@ -1,13 +1,16 @@
 """Module for saving and loading xtructure dataclasses."""
 
+from __future__ import annotations
+
 import importlib
 import os
 from collections.abc import Mapping
-from typing import Any, Dict, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Type
 
 import jax.numpy as jnp
 import numpy as np
 
+from xtructure.core.base import XtructurableBase
 from xtructure.core.layout import get_type_layout
 from xtructure.core.layout.bitpack import from_uint8, to_uint8
 from xtructure.core.layout.conversion import cast_declared_dtype
@@ -16,7 +19,9 @@ from xtructure.core.layout.traversal import (
     iter_leaf_values,
 )
 from xtructure.core.layout.types import AggregateBitpackLayout, LeafLayout
-from xtructure.core.protocol import Xtructurable
+
+if TYPE_CHECKING:
+    from xtructure.core.protocol import Xtructurable
 
 METADATA_MODULE_KEY = "__xtructure_class_module__"
 METADATA_CLASS_NAME_KEY = "__xtructure_class_name__"
@@ -102,7 +107,7 @@ def save(path: str, instance: Xtructurable, *, packed: bool = True):
     saving each field as a NumPy array. It also stores metadata to enable
     reconstruction of the original dataclass type upon loading.
     """
-    if not isinstance(instance, Xtructurable):
+    if not isinstance(instance, XtructurableBase):
         raise TypeError("The provided instance is not a valid xtructure dataclass.")
     instance.layout
 
@@ -227,7 +232,7 @@ def load(path: str, cls: Optional[Type[Xtructurable]] = None) -> Xtructurable:
         class_name = str(data[METADATA_CLASS_NAME_KEY])
 
         if cls is not None:
-            if not (isinstance(cls, type) and issubclass(cls, Xtructurable)):
+            if not (isinstance(cls, type) and issubclass(cls, XtructurableBase)):
                 raise TypeError(f"Expected an Xtructurable subclass, got {cls!r}.")
             if cls.__module__ != module_name or cls.__name__ != class_name:
                 raise TypeError(
