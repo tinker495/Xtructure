@@ -11,6 +11,7 @@ This module owns:
   IO packs whole leaves off `LeafLayout.io_pack_bits` and enters through
   `to_uint8` / `from_uint8` instead.
 - `build_aggregate_bitpack_layout`: aggregate eligibility builder.
+- `pack_aggregate_words` / `unpack_aggregate_field`: batched little-endian word operations.
 
 `__all__` is the Bitpack Layout surface other Modules may cross. Everything
 else here is internal; first-party tests may still observe it.
@@ -47,6 +48,8 @@ __all__ = [
     "pack_field",
     "unpack_field",
     "build_aggregate_bitpack_layout",
+    "pack_aggregate_words",
+    "unpack_aggregate_field",
 ]
 
 
@@ -411,6 +414,129 @@ def _unpack_rows_device(
         return out
 
     return jax.vmap(_unpack_row)(flat)
+
+
+def _shift_parts(values: jax.Array, offsets: np.ndarray) -> jax.Array:
+    """Shift a field that fits in one register to or from its storage words."""
+    left = np.maximum(-offsets, 0).astype(np.uint32)
+    right = np.maximum(offsets, 0).astype(np.uint32)
+    return jnp.where(offsets < 0, values << left, values >> right)
+
+
+def _pack_field(values: jax.Array, field: AggregateLeafLayout, dtype: Any) -> jax.Array:
+    width = jnp.iinfo(dtype).bits
+    offset = field.bit_offset % width
+    count = ceil_div(offset + field.bit_len, width)
+    bits = field.bits
+    mask = jnp.uint32((1 << bits) - 1)
+
+    if width % bits == 0 and offset % bits == 0:
+        per_word = width // bits
+        prefix = offset // bits
+        suffix = count * per_word - prefix - field.nvalues
+        lanes = jnp.pad(values, ((0, 0), (prefix, suffix))).reshape(
+            values.shape[0], count, per_word
+        )
+        shifts = jnp.arange(per_word, dtype=jnp.uint32) * bits
+        return jnp.bitwise_or.reduce((lanes.astype(jnp.uint32) & mask) << shifts, axis=-1)
+
+    if field.bit_len <= 32:
+        shifts = jnp.arange(field.nvalues, dtype=jnp.uint32) * bits
+        register = jnp.bitwise_or.reduce((values.astype(jnp.uint32) & mask) << shifts, axis=-1)
+        return _shift_parts(register[:, None], np.arange(count) * width - offset)
+
+    # The block codec pads its last block. Only keep bytes that touch this field.
+    raw = jnp.asarray(jax.vmap(lambda row: to_uint8(row, bits))(values.astype(jnp.uint32)))
+    nbytes = count * (width // 8)
+    if raw.shape[1] < nbytes:
+        raw = jnp.pad(raw, ((0, 0), (0, nbytes - raw.shape[1])))
+    raw = raw[:, :nbytes]
+    if width > 8:
+        raw = jax.lax.bitcast_convert_type(raw.reshape(values.shape[0], count, width // 8), dtype)
+    words = raw.astype(jnp.uint32)
+    if not offset:
+        return words
+    carry = jnp.pad(words[:, :-1] >> (width - offset), ((0, 0), (1, 0)))
+    return (words << offset) | carry
+
+
+@functools.partial(jax.jit, static_argnames=("fields", "dtype"))
+def pack_aggregate_words(
+    arrays: tuple[jax.Array, ...], fields: tuple[AggregateLeafLayout, ...], dtype: Any
+) -> jax.Array:
+    """Combine consecutive fields, merging only their shared boundary word."""
+    parts: list[jax.Array] = []
+    for values, field in zip(arrays, fields, strict=True):
+        if field.nvalues == 0:
+            continue
+        words = _pack_field(values, field, dtype)
+        if field.bit_offset % jnp.iinfo(dtype).bits:
+            previous = parts.pop()
+            if previous.shape[1] > 1:
+                parts.append(previous[:, :-1])
+            parts.append(previous[:, -1:] | words[:, :1])
+            words = words[:, 1:]
+        if words.shape[1]:
+            parts.append(words)
+    if not parts:
+        return jnp.zeros((arrays[0].shape[0], 0), dtype=dtype)
+    return jnp.concatenate(parts, axis=1).astype(dtype)
+
+
+def _selected_values(words: jax.Array, field: AggregateLeafLayout, indices: jax.Array) -> jax.Array:
+    """Gather just the words that can overlap each requested value."""
+    width = jnp.iinfo(words.dtype).bits
+    bits = field.bits
+    pos = jnp.uint32(field.bit_offset) + indices.astype(jnp.uint32) * jnp.uint32(bits)
+    start = (pos // jnp.uint32(width)).astype(jnp.int32)
+    shift = pos % jnp.uint32(width)
+    values = words[:, start].astype(jnp.uint32) >> shift
+    # A 32-bit value can touch five bytes when it starts partway into a byte.
+    for step in range(1, ceil_div(bits + width - 1, width)):
+        distance = jnp.uint32(step * width) - shift
+        extra = words[:, jnp.minimum(start + step, words.shape[1] - 1)].astype(jnp.uint32)
+        values |= jnp.where(distance < bits, extra << (distance & jnp.uint32(31)), jnp.uint32(0))
+    return (values & jnp.uint32((1 << bits) - 1)).astype(field.unpack_dtype)
+
+
+@functools.partial(jax.jit, static_argnames=("field",))
+def unpack_aggregate_field(
+    words: jax.Array, field: AggregateLeafLayout, indices: jax.Array | None = None
+) -> jax.Array:
+    """Return a batch of flattened values, preserving the selection order."""
+    if indices is not None:
+        return _selected_values(words, field, indices)
+    if not field.nvalues:
+        return jnp.zeros((words.shape[0], 0), dtype=field.unpack_dtype)
+
+    width = jnp.iinfo(words.dtype).bits
+    first, offset = divmod(field.bit_offset, width)
+    count = ceil_div(offset + field.bit_len, width)
+    cells = words[:, first : first + count].astype(jnp.uint32)
+    bits = field.bits
+    if width % bits == 0 and offset % bits == 0:
+        per_word = width // bits
+        shifts = jnp.arange(per_word, dtype=jnp.uint32) * bits
+        lanes = (cells[:, :, None] >> shifts).reshape(words.shape[0], count * per_word)
+        start = offset // bits
+        values = lanes[:, start : start + field.nvalues]
+    elif field.bit_len <= 32:
+        parts = _shift_parts(cells, offset - np.arange(count) * width)
+        register = jnp.bitwise_or.reduce(parts, axis=-1)
+        values = register[:, None] >> (jnp.arange(field.nvalues, dtype=jnp.uint32) * bits)
+    else:
+        if offset:
+            carry = jnp.pad(cells[:, 1:] << (width - offset), ((0, 0), (0, 1)))
+            cells = (cells >> offset) | carry
+        raw = cells.astype(words.dtype)
+        if width > 8:
+            raw = jax.lax.bitcast_convert_type(raw, jnp.uint8).reshape(
+                words.shape[0], count * (width // 8)
+            )
+        raw = raw[:, : ceil_div(field.bit_len, 8)]
+        return jnp.asarray(jax.vmap(lambda row: from_uint8(row, (field.nvalues,), bits))(raw))
+
+    return (values & jnp.uint32((1 << bits) - 1)).astype(field.unpack_dtype)
 
 
 def build_aggregate_bitpack_layout(

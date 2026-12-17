@@ -14,16 +14,14 @@ Rules:
 
 from __future__ import annotations
 
-import importlib
+import math
 from typing import Any, Type, TypeVar
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-from jax import lax
 
 from xtructure.core.field_descriptors import FieldDescriptor
-from xtructure.core.layout.bitpack import ceil_div
+from xtructure.core.layout.bitpack import ceil_div, pack_aggregate_words, unpack_aggregate_field
 from xtructure.core.layout.conversion import cast_declared_dtype
 from xtructure.core.layout.traversal import (
     build_instance_from_leaf_values,
@@ -34,10 +32,45 @@ from xtructure.core.layout.type_layout import get_type_layout
 from xtructure.core.layout.types import AggregateBitpackReason, AggregateLeafLayout
 from xtructure.core.protocol import Xtructurable
 
-from .bits import _extract_bits, _insert_bits
-from .generated import GENERATED_PACKED_ROLE, register_generated_class
+from .generated import GENERATED_PACKED_ROLE, GENERATED_UNPACKED_VIEW_ROLE, register_generated_class
 
 T = TypeVar("T")
+
+
+def _build_view_types(root_cls: type) -> dict[type, type]:
+    """Build a logical view type for each nested owner in the aggregate."""
+    view_cache: dict[type, type] = {}
+    root_aggregate = get_type_layout(root_cls).aggregate_bitpack
+
+    def _build_view_type(orig: type) -> type:
+        cached = view_cache.get(orig)
+        if cached is not None:
+            return cached
+
+        view_name = f"{orig.__name__}Unpacked"
+        annotations: dict[str, Any] = {}
+        for field in root_aggregate.view_fields_for(orig):
+            if field.nested_type is not None:
+                nested_view = _build_view_type(field.nested_type)
+                annotations[field.name] = FieldDescriptor.scalar(dtype=nested_view)
+            else:
+                annotations[field.name] = FieldDescriptor.tensor(
+                    dtype=field.unpack_dtype,
+                    shape=tuple(field.unpacked_shape),
+                    fill_value=0,
+                )
+        View = type(
+            view_name,
+            (Xtructurable,),
+            {"__module__": orig.__module__, "__annotations__": annotations},
+            bitpack="off",
+        )
+        register_generated_class(View, role=GENERATED_UNPACKED_VIEW_ROLE)
+        view_cache[orig] = View
+        return View
+
+    _build_view_type(root_cls)
+    return view_cache
 
 
 def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
@@ -47,7 +80,8 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
         if aggregate.reason_kind is AggregateBitpackReason.SCALAR_NESTED:
             raise NotImplementedError(reason)
         raise ValueError(reason)
-    specs = list(aggregate.leaves)
+    specs = aggregate.leaves
+    by_path: dict[tuple[str, ...], AggregateLeafLayout] = {s.path: s for s in specs}
     total_bits = int(aggregate.total_bits)
     words_all_len = aggregate.words_all_len
     stored_words_len = aggregate.stored_words_len
@@ -72,69 +106,23 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
 
     register_generated_class(Packed, role=GENERATED_PACKED_ROLE)
 
-    # Build nested logical-view unpacked classes mirroring the original structure,
-    # using the decoded dtypes (bool/uint8/uint32).
-    build_unpacked_view_cls = getattr(
-        importlib.import_module(".view", __name__),
-        "build_unpacked_view_cls",
-    )
-    UnpackedView, _view_cache = build_unpacked_view_cls(cls)
-
-    def _pack_instance(instance: Any) -> tuple[jax.Array, jax.Array]:
-        batch = instance.shape
-
-        # Flatten batch dims
-        flat_n = int(np.prod(np.array(batch, dtype=np.int64))) if batch else 1
-
-        # Prepare per-leaf flattened arrays of shape (flat_n, nvalues)
-        field_rows = []
-        for s in specs:
-            arr = jnp.asarray(get_path_value(instance, s.path))
-            arr_flat = arr.reshape((flat_n, s.nvalues))
-            field_rows.append(arr_flat)
-
-        def _pack_row(*row_fields):
-            # Pack into full uint32 word stream of length words_all_len.
-            words = jnp.zeros((words_all_len,), dtype=jnp.uint32)
-
-            for s, values in zip(specs, row_fields):
-                vals_u32 = values.astype(jnp.uint32)
-
-                def body(i, w):
-                    bit_pos = jnp.uint32(s.bit_offset) + jnp.uint32(i) * jnp.uint32(s.bits)
-                    v = vals_u32[i]
-                    return _insert_bits(w, bit_pos, v, s.bits)
-
-                words = lax.fori_loop(0, s.nvalues, body, words)
-
-            if tail_bytes == 0:
-                stored_words = words
-                tail = jnp.zeros((0,), dtype=jnp.uint8)
-                return stored_words, tail
-
-            # Split last word into 1..2 byte tail.
-            last = words[-1]
-            tail = jnp.stack(
-                [
-                    ((last >> jnp.uint32(8 * i)) & jnp.uint32(0xFF)).astype(jnp.uint8)
-                    for i in range(tail_bytes)
-                ]
-            )
-            stored_words = words[:-1] if words_all_len > 1 else jnp.zeros((0,), dtype=jnp.uint32)
-            return stored_words, tail
-
-        packed_words_2d, packed_tail_2d = jax.vmap(_pack_row)(*field_rows)
-        packed_words = packed_words_2d.reshape(batch + (stored_words_len,))
-        packed_tail = (
-            packed_tail_2d.reshape(batch + (tail_bytes,))
-            if tail_bytes
-            else jnp.zeros(batch + (0,), dtype=jnp.uint8)
-        )
-        return packed_words, packed_tail
+    view_types = _build_view_types(cls)
 
     def packed_prop(self):
-        words, tail = _pack_instance(self)
-        return Packed(words=words, tail=tail)
+        batch = self.shape
+        n = math.prod(batch)
+        arrays = tuple(
+            jnp.asarray(get_path_value(self, s.path)).reshape(n, s.nvalues) for s in specs
+        )
+        words = pack_aggregate_words(arrays, specs, jnp.uint32)
+        if tail_bytes:
+            shifts = jnp.arange(tail_bytes, dtype=jnp.uint32) * 8
+            tail = (words[:, -1:] >> shifts).astype(jnp.uint8).reshape(batch + (tail_bytes,))
+        else:
+            tail = jnp.zeros(batch + (0,), dtype=jnp.uint8)
+        return Packed(
+            words=words[:, :stored_words_len].reshape(batch + (stored_words_len,)), tail=tail
+        )
 
     setattr(cls, "Packed", Packed)
     setattr(cls, "packed", property(packed_prop))
@@ -171,7 +159,7 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
 
     def _words_all_from_packed(packed: Any) -> jax.Array:
         """Return (flat_n, words_all_len) uint32 words, reconstructing last word from tail if needed."""
-        flat_n = int(np.prod(np.array(packed.shape, dtype=np.int64))) if packed.shape else 1
+        flat_n = math.prod(packed.shape)
         words = jnp.asarray(packed.words, dtype=jnp.uint32).reshape((flat_n, stored_words_len))
         if tail_bytes == 0:
             return words
@@ -184,47 +172,13 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
             return jnp.concatenate([words, last[:, None]], axis=1)
         return last[:, None]
 
-    def _normalize_indices(indices: Any, *, nvalues: int) -> jax.Array:
-        """Normalize indices to a 1D int32 JAX array."""
-        if indices is None:
-            return jnp.arange(nvalues, dtype=jnp.int32)
-        if isinstance(indices, slice):
-            start = 0 if indices.start is None else int(indices.start)
-            stop = nvalues if indices.stop is None else int(indices.stop)
-            step = 1 if indices.step is None else int(indices.step)
-            return jnp.arange(start, stop, step, dtype=jnp.int32)
-        if isinstance(indices, (list, tuple, np.ndarray)):
-            return jnp.asarray(indices, dtype=jnp.int32).reshape((-1,))
-        return jnp.asarray(indices, dtype=jnp.int32).reshape((-1,))
-
-    def _decode_field(row_words: jax.Array, s: AggregateLeafLayout, indices: Any) -> jax.Array:
-        """Decode selected flattened indices for one field from a single row of words."""
-        idxs = _normalize_indices(indices, nvalues=s.nvalues)
-        # Convert to bit positions and extract bits per index.
-        bit_pos = jnp.uint32(s.bit_offset) + idxs.astype(jnp.uint32) * jnp.uint32(s.bits)
-        vals = jax.vmap(lambda bp: _extract_bits(row_words, bp, s.bits))(bit_pos).astype(jnp.uint32)
-        return vals.astype(s.unpack_dtype)
-
-    # Add unpacking on Packed (full unpack).
     def unpacked_prop(self):
-        batch = self.shape
-        words_all = _words_all_from_packed(self)
-
-        # Decode each leaf spec in a memory-efficient way (one leaf at a time),
-        # then reconstruct nested view instances.
-        decoded_by_path: dict[tuple[str, ...], jax.Array] = {}
-        for s in specs:
-            decoded = jax.vmap(lambda row: _decode_field(row, s, None))(
-                words_all
-            )  # (flat_n, nvalues)
-            decoded = decoded.reshape(batch + s.unpacked_shape)
-            decoded_by_path[s.path] = decoded
-
-        return build_instance_from_leaf_values(
-            cls,
-            decoded_by_path,
-            type_map=_view_cache,
-        )
+        words = _words_all_from_packed(self)
+        decoded = {
+            s.path: unpack_aggregate_field(words, s).reshape(self.shape + s.unpacked_shape)
+            for s in specs
+        }
+        return build_instance_from_leaf_values(cls, decoded, type_map=view_types)
 
     setattr(Packed, "unpacked", property(unpacked_prop))
 
@@ -257,29 +211,20 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
 
         # Support dotted paths for nested leaves: "inner.codes"
         path = tuple(name.split(".")) if isinstance(name, str) else tuple(name)
-        spec = None
-        for s in specs:
-            if s.path == path:
-                spec = s
-                break
-        if spec is None:
+        if path not in by_path:
             raise KeyError(f"Unknown field '{name}' for {packed_name}.")
+        spec = by_path[path]
+        if isinstance(indices, slice):
+            start = 0 if indices.start is None else int(indices.start)
+            stop = spec.nvalues if indices.stop is None else int(indices.stop)
+            step = 1 if indices.step is None else int(indices.step)
+            indices = jnp.arange(start, stop, step, dtype=jnp.int32)
+        elif indices is not None:
+            indices = jnp.asarray(indices, dtype=jnp.int32).reshape(-1)
 
-        batch = self.shape
-        words_all = _words_all_from_packed(self)
-
-        decoded = jax.vmap(lambda row: _decode_field(row, spec, indices))(words_all)
-
-        # Shape the output.
-        flat_n = decoded.shape[0]
-        batch_size = int(np.prod(np.array(batch, dtype=np.int64))) if batch else 1
-        assert flat_n == batch_size
-
-        if indices is None:
-            out = decoded.reshape(batch + spec.unpacked_shape)
-        else:
-            out = decoded.reshape(batch + (decoded.shape[1],))
-
+        values = unpack_aggregate_field(_words_all_from_packed(self), spec, indices)
+        shape = spec.unpacked_shape if indices is None else (values.shape[1],)
+        out = values.reshape(self.shape + shape)
         if dtype_policy == "declared":
             out = cast_declared_dtype(
                 out,
