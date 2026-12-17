@@ -86,20 +86,21 @@ def packed_num_bytes(num_values: int, active_bits: int) -> int:
     return ceil_div(num_values, block_bits // active_bits) * (block_bits // 8)
 
 
-def compute_word_tail_layout(total_bits: int) -> tuple[int, int, int]:
-    """Return (words_all_len, stored_words_len, tail_bytes)."""
-    if total_bits < 0:
-        raise ValueError("total_bits must be non-negative")
-    words_all_len = ceil_div(total_bits, 32) if total_bits else 0
-    rem_bits = total_bits % 32
-    rem_bytes = ceil_div(rem_bits, 8) if rem_bits else 0
-    if rem_bytes in (1, 2):
-        tail_bytes = rem_bytes
-        stored_words_len = max(words_all_len - 1, 0)
-    else:
-        tail_bytes = 0
-        stored_words_len = words_all_len
-    return words_all_len, stored_words_len, tail_bytes
+def _aggregate_storage(total_bits: int) -> tuple[np.dtype, tuple[int, ...]]:
+    """Choose one static word type and intrinsic shape for every batch and device."""
+    if 0 < total_bits <= 8:
+        return np.dtype("uint8"), ()
+    if 8 < total_bits <= 16:
+        return np.dtype("uint16"), ()
+    if 33 <= total_bits <= 48:
+        return np.dtype("uint16"), (3, 1)
+    # A square block of nine bytes avoids the padding of a single nine-byte axis.
+    if 65 <= total_bits <= 72:
+        return np.dtype("uint8"), (3, 3)
+    # In these ranges byte words save space without increasing tiled allocation.
+    if 33 <= total_bits % 64 <= 48:
+        return np.dtype("uint8"), (ceil_div(total_bits, 8), 1)
+    return np.dtype("uint32"), (ceil_div(total_bits, 32), 1)
 
 
 def to_uint8(values: chex.Array, active_bits: int = 1) -> chex.Array:
@@ -521,8 +522,11 @@ def unpack_aggregate_field(
         start = offset // bits
         values = lanes[:, start : start + field.nvalues]
     elif field.bit_len <= 32:
-        parts = _shift_parts(cells, offset - np.arange(count) * width)
-        register = jnp.bitwise_or.reduce(parts, axis=-1)
+        # At most five words contribute. Static shifts fuse into the consumer
+        # without materializing a separate reduction for this short field.
+        register = cells[:, 0] >> offset
+        for index in range(1, count):
+            register |= cells[:, index] << (index * width - offset)
         values = register[:, None] >> (jnp.arange(field.nvalues, dtype=jnp.uint32) * bits)
     else:
         if offset:
@@ -562,8 +566,8 @@ def build_aggregate_bitpack_layout(
             leaves=(),
             total_bits=0,
             words_all_len=0,
-            stored_words_len=0,
-            tail_bytes=0,
+            storage_dtype=np.dtype("uint32"),
+            storage_intrinsic_shape=(0, 1),
             view_fields_by_owner=(),
         )
 
@@ -650,16 +654,16 @@ def build_aggregate_bitpack_layout(
         )
 
     total_bits = int(bit_offset)
-    words_all_len, stored_words_len, tail_bytes = compute_word_tail_layout(total_bits)
+    dtype, shape = _aggregate_storage(total_bits)
     return AggregateBitpackLayout(
         eligible=True,
         reason=None,
         reason_kind=None,
         leaves=tuple(leaves),
         total_bits=total_bits,
-        words_all_len=words_all_len,
-        stored_words_len=stored_words_len,
-        tail_bytes=tail_bytes,
+        words_all_len=ceil_div(total_bits, 32),
+        storage_dtype=dtype,
+        storage_intrinsic_shape=shape,
         view_fields_by_owner=tuple(
             (owner, tuple(owner_fields)) for owner, owner_fields in view_fields_by_owner.items()
         ),

@@ -1,3 +1,5 @@
+from dataclasses import fields
+
 import chex
 import jax.numpy as jnp
 import pytest
@@ -16,6 +18,8 @@ class AggState(Xtructurable, bitpack="aggregate"):
 
 
 def test_aggregate_pack_roundtrip_single():
+    # Author: tinker495. These fields occupy 17 + 54*3 + 5*12 = 239 bits.
+    # A single 30-byte array keeps all 239 bits without a separately tiled tail.
     s = AggState.default()
     s = s.replace(
         flags=jnp.array([True] * 17, dtype=jnp.bool_),
@@ -24,8 +28,10 @@ def test_aggregate_pack_roundtrip_single():
     )
 
     p = s.packed
-    assert p.words.dtype == jnp.uint32
-    assert p.tail.dtype == jnp.uint8
+    assert tuple(field.name for field in fields(p)) == ("words",)
+    assert p.words.dtype == jnp.uint8
+    assert p.words.shape == (30, 1)
+    assert p.words.nbytes == 30
 
     u = p.unpacked
     chex.assert_trees_all_equal(u.flags, s.flags)
@@ -73,12 +79,13 @@ class AggStateAuto(Xtructurable):
 
 def test_generated_representations_validate_their_own_schema():
     # Author: tinker495. Packed storage and logical views have distinct declared
-    # dtypes/shapes; each constructor must enforce its own representation.
+    # dtypes and shapes. Use the correct byte dtype in the shape case so a dtype
+    # error cannot hide a failure to enforce the two storage axes.
     packed = AggState.Packed.default()
     with pytest.raises(TypeError, match="expected dtype"):
         packed.replace(words=packed.words.astype(jnp.int32))
     with pytest.raises(ValueError, match="expected trailing shape"):
-        packed.replace(words=jnp.zeros((packed.words.size + 1,), dtype=jnp.uint32))
+        packed.replace(words=jnp.zeros((packed.words.size + 1,), dtype=jnp.uint8))
     view = packed.unpacked
     with pytest.raises(TypeError, match="expected dtype"):
         view.replace(codes=view.codes.astype(jnp.uint16))
@@ -110,15 +117,20 @@ def test_original_validators_run_on_original_restore_not_packed_views():
 
 
 def test_aggregate_auto_enabled_when_all_fields_have_bits():
+    # Author: tinker495. Automatic and explicit packing must choose the same
+    # physical words for identical fields so changing the mode does not alter IO.
     s = AggStateAuto.default()
     p = s.packed
     u = p.unpacked
-    assert hasattr(AggStateAuto, "Packed")
-    assert p.words.dtype == jnp.uint32
+    assert type(p) is AggStateAuto.Packed
+    assert p.words.dtype == jnp.uint8
+    assert p.words.shape == (30, 1)
     assert u.codes.dtype == jnp.uint32
 
 
 def test_aggregate_unpack_dtype_policy_and_schema():
+    # Author: tinker495. Consumers size buffers from the schema. Its word count,
+    # storage axes and byte count must describe the only leaf in a packed row.
     s = AggState.default()
     p = s.packed
     u_default = p.unpack(dtype_policy="default")
@@ -127,10 +139,12 @@ def test_aggregate_unpack_dtype_policy_and_schema():
     assert o_declared.__class__.__name__ == "AggState"
     schema = AggState.bitpack_schema()
     assert schema["mode"] == "aggregate"
-    assert (
-        schema["storage_bytes"]
-        == AggState.Packed.default_shape.words[0] * 4 + AggState.Packed.default_shape.tail[0]
-    )
+    assert tuple(AggState.Packed.default_shape._fields) == ("words",)
+    assert schema["storage_intrinsic_shape"] == AggState.Packed.default_shape.words == (30, 1)
+    assert schema["storage_dtype"] == "uint8"
+    assert schema["words_len"] == 30
+    assert schema["tail_bytes"] == 0
+    assert schema["storage_bytes"] == p.words.nbytes == 30
 
 
 def test_aggregate_unpack_field_partial():
