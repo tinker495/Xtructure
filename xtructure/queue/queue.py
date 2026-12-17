@@ -93,12 +93,12 @@ def _queue_getitem_jit(queue, idx: jax.Array) -> Xtructurable:
 class Queue:
     """
     A JAX-compatible bounded batched Queue data structure.
-    Optimized for parallel operations on GPU using JAX.
+    Stores all value fields in one byte buffer on GPU and TPU.
 
     Attributes:
         max_size: Maximum number of elements the queue can hold before ``clear()``.
         value_class: The Xtructurable class stored in the queue.
-        val_store: Packed byte storage, ``uint8[max_size, row_bytes]``.
+        val_store: Opaque packed byte storage. Use the container methods for row access.
         head: Index of the first live item in the queue (``0 <= head <= tail <= max_size``).
         tail: Index of the next available slot (``0 <= head <= tail <= max_size``).
     """

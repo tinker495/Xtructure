@@ -75,13 +75,13 @@ def _stack_getitem_jit(stack, idx: jax.Array) -> Xtructurable:
 class Stack:
     """
     A JAX-compatible bounded batched Stack data structure.
-    Optimized for parallel operations on GPU using JAX.
+    Stores all value fields in one byte buffer on GPU and TPU.
 
     Attributes:
         max_size: Maximum number of elements the stack can hold.
         value_class: The Xtructurable class stored in the stack.
         size: Current number of elements in the stack (``0 <= size <= max_size``).
-        val_store: Packed byte storage, ``uint8[max_size, row_bytes]``.
+        val_store: Opaque packed byte storage. Use the container methods for row access.
     """
 
     max_size: int
