@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import pytest
 
 from tests.testdata import HashValueAB, OddBytesValue47
-from xtructure import FieldDescriptor, HashTable, HashTableProbe, Xtructurable
+from xtructure import FieldDescriptor, HashIdx, HashTable, HashTableProbe, Xtructurable
 from xtructure.core import hash as hash_adapter
 from xtructure.hashtable.hash_utils import (
     _compute_unique_mask_from_uint32eds,
@@ -437,3 +437,105 @@ def test_lookup_parallel_probe_reuse_and_assume_unique_are_bit_identical():
     wrong_probe = probe._replace(index=probe.index[:10])
     with pytest.raises(ValueError, match="HashTableProbe.index shape"):
         seed_table.lookup_parallel(samples, False, probe=wrong_probe)
+
+
+def test_hash_table_bucket_fill_levels_uint32_and_bucket_size_bounds():
+    # Author: tinker495. Enforce 32-bit SIZE_DTYPE bucket_fill_levels across backends
+    # and reject bucket_size outside [1, 255] so uint8 BucketIdx.slot_index never wraps.
+    table: HashTable = HashTable.build(HashValueAB, 1, 128, bucket_size=8)
+    assert table.bucket_fill_levels.dtype == jnp.uint32
+
+    for bad_bucket_size in (0, 256):
+        with pytest.raises(ValueError, match="bucket_size must be in \\[1, 255\\]"):
+            HashTable.build(HashValueAB, 1, 128, bucket_size=bad_bucket_size)
+
+
+def test_lookup_parallel_forced_fingerprint_multi_collision_slot_stepping():
+    # Author: tinker495. Verify in-bucket slot-stepping finds true keys behind multiple
+    # colliding 32-bit fingerprints, preserves resolve_parallel miss slots, and does
+    # not charge probes on in-bucket retries when max_probes == bucket_size.
+    distinct = HashValueAB.default((5,))
+    distinct = distinct.replace(
+        a=jnp.array([10, 20, 30, 40, 50], dtype=jnp.uint8),
+        b=jnp.array([[[1, 2]], [[3, 4]], [[5, 6]], [[7, 8]], [[9, 10]]], dtype=jnp.uint32),
+    )
+
+    bucket_size = 4
+    # Part 1: non-full bucket with 2 colliding items followed by a 3rd item and miss.
+    table: HashTable = HashTable.build(
+        HashValueAB, 7, 16, bucket_size=bucket_size, max_probes=bucket_size
+    )
+    table, _, _, _ = table.parallel_insert(distinct[:3], assume_unique=True)
+
+    probe_3 = get_new_idx_byterized_batched(distinct[:4], table._capacity, table.seed)
+    # Place distinct[0..2] into the same bucket (distinct[3]'s initial bucket)
+    # with identical fingerprints so slot 0 and slot 1 are false positives for distinct[2],
+    # and all 3 slots are false positives for missing distinct[3].
+    target_bucket = int(probe_3.index[3])
+    colliding_fp = probe_3.fingerprint[3]
+    flat_base = target_bucket * bucket_size
+
+    table = table.replace(
+        table=table.table.at[flat_base : flat_base + 3].set(distinct[:3]),
+        fingerprints=table.fingerprints.at[flat_base : flat_base + 3].set(colliding_fp),
+        bucket_fill_levels=table.bucket_fill_levels.at[target_bucket].set(jnp.uint32(3)),
+    )
+
+    # Probe distinct[2] using distinct[3]'s colliding fingerprint and target bucket.
+    # Lookup distinct[3] (missing) first: should visit slots 0..2 and return (bucket, 3).
+    miss_idx, miss_found, miss_slots = table.resolve_parallel(
+        distinct[3:4], jnp.array([True], dtype=jnp.bool_)
+    )
+    assert not bool(miss_found[0])
+    assert int(miss_idx.index[0]) == flat_base + 3
+    assert int(miss_slots.bucket.index[0]) == target_bucket
+    assert int(miss_slots.bucket.slot_index[0]) == 3
+
+    # Verify parallel_insert_resolved inserts distinct[3] into slot 3 of that bucket.
+    inserted_tbl, ins_mask, _, ins_idx = table.parallel_insert_resolved(
+        distinct[3:4], miss_slots, jnp.array([True], dtype=jnp.bool_)
+    )
+    assert bool(ins_mask[0])
+    assert int(ins_idx.index[0]) == flat_base + 3
+    assert inserted_tbl[HashIdx(index=jnp.uint32(flat_base + 3))] == distinct[3]
+
+    # Now probe distinct[2] via custom HashTableProbe pointing to target_bucket & colliding_fp.
+    probe_hit = HashTableProbe(
+        index=jnp.array([target_bucket], dtype=jnp.uint32),
+        step=jnp.array([1], dtype=jnp.uint32),
+        uint32ed=distinct[2:3].uint32ed,
+        fingerprint=jnp.array([colliding_fp], dtype=jnp.uint32),
+    )
+    hit_idx, hit_found = table.lookup_parallel(distinct[2:3], probe=probe_hit, assume_unique=True)
+    assert bool(hit_found[0])
+    assert int(hit_idx.index[0]) == flat_base + 2
+
+    # Part 2: full bucket (4 colliding slots) with max_probes == bucket_size.
+    # Slot-stepping must check all 4 slots (reaching slot 3 hit) without exhausting probes,
+    # and on miss must return exhausted slot_index == bucket_size.
+    full_tbl = table.replace(
+        table=table.table.at[flat_base + 3].set(distinct[3]),
+        fingerprints=table.fingerprints.at[flat_base + 3].set(colliding_fp),
+        bucket_fill_levels=table.bucket_fill_levels.at[target_bucket].set(jnp.uint32(4)),
+    )
+    probe_last = probe_hit._replace(uint32ed=distinct[3:4].uint32ed)
+    last_idx, last_found = full_tbl.lookup_parallel(
+        distinct[3:4], probe=probe_last, assume_unique=True
+    )
+    assert bool(last_found[0])
+    assert int(last_idx.index[0]) == flat_base + 3
+
+    miss_full_idx, miss_full_found, miss_full_slots = full_tbl.resolve_parallel(
+        distinct[4:5].replace(a=jnp.array([99], dtype=jnp.uint8)),
+        jnp.array([True], dtype=jnp.bool_),
+    )
+    # Build an explicit probe targeting target_bucket with colliding_fp on full bucket:
+    probe_miss_full = probe_hit._replace(uint32ed=distinct[4:5].uint32ed)
+    miss_full_idx2, miss_full_found2 = full_tbl.lookup_parallel(
+        distinct[4:5], probe=probe_miss_full, assume_unique=True
+    )
+    assert not bool(miss_full_found2[0])
+    assert int(miss_full_idx2.index[0]) == flat_base + bucket_size
+    assert miss_full_slots.bucket.slot_index.dtype == jnp.uint8
+    assert miss_full_idx.shape == (1,)
+    assert not bool(miss_full_found[0])

@@ -99,7 +99,7 @@ print("\n--- BGPQ Example ---")
 
 # Build a BGPQ with a specific batch size
 key = jax.random.PRNGKey(1)
-pq_batch_size = 64
+pq_batch_size = 128
 priority_queue = BGPQ.build(
     2000,
     pq_batch_size,
@@ -111,7 +111,7 @@ print(
 
 # Prepare a batch of keys and values to insert
 key, subkey1, subkey2 = jax.random.split(key, 3)
-keys_to_insert = jax.random.uniform(subkey1, (pq_batch_size,)).astype(jnp.float16)
+keys_to_insert = jax.random.uniform(subkey1, (pq_batch_size,)).astype(jnp.float32)
 values_to_insert = MyDataValue.random((pq_batch_size,), key=subkey2)
 
 # Insert data

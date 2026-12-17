@@ -34,7 +34,7 @@ from ._insert import (
 
 
 @partial(jax.jit, static_argnums=(0, 1, 2, 3))
-def _bgpq_build_jit(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float16):
+def _bgpq_build_jit(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float32):
     # Calculate branch size, rounding up if total_size not divisible by batch_size
     branch_size = (
         total_size // batch_size if total_size % batch_size == 0 else total_size // batch_size + 1
@@ -43,11 +43,13 @@ def _bgpq_build_jit(total_size, batch_size, value_class=Xtructurable, key_dtype=
     heap_size = jnp.zeros((), dtype=SIZE_DTYPE)
     buffer_size = jnp.zeros((), dtype=SIZE_DTYPE)
 
-    # Initialize storage arrays with infinity for unused slots
+    # Initialize storage arrays with infinity for unused slots.
+    # Keep buffer length at batch_size with buffer_size <= batch_size - 1 so
+    # merges stay 2 * batch_size aligned while retaining at least one +inf tail slot.
     key_store = jnp.full((branch_size, batch_size), jnp.inf, dtype=key_dtype)
     val_store = value_class.default((branch_size, batch_size))
-    key_buffer = jnp.full((batch_size - 1,), jnp.inf, dtype=key_dtype)
-    val_buffer = value_class.default((batch_size - 1,))
+    key_buffer = jnp.full((batch_size,), jnp.inf, dtype=key_dtype)
+    val_buffer = value_class.default((batch_size,))
 
     return BGPQ(
         max_size=max_size,
@@ -84,24 +86,27 @@ class BGPQ:
     buffer_size: jax.Array
     branch_size: int
     batch_size: int
-    key_store: jax.Array  # shape = (total_size, batch_size)
-    val_store: Xtructurable  # shape = (total_size, batch_size, ...)
-    key_buffer: jax.Array  # shape = (batch_size - 1,)
-    val_buffer: Xtructurable  # shape = (batch_size - 1, ...)
+    key_store: jax.Array  # shape = (branch_size, batch_size)
+    val_store: Xtructurable  # shape = (branch_size, batch_size, ...)
+    key_buffer: jax.Array  # shape = (batch_size,), <= batch_size - 1 active items + >= 1 +inf tail
+    val_buffer: Xtructurable  # shape = (batch_size, ...)
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with the given fields replaced (bound by @base_dataclass at runtime)."""
         return dataclasses.replace(self, **changes)
 
     @staticmethod
-    def build(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float16) -> "BGPQ":
+    def build(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float32) -> "BGPQ":
         """
         Create a new BGPQ instance with specified capacity.
 
         Args:
             total_size: Total number of elements the queue can store
-            batch_size: Size of batched operations
+            batch_size: Size of batched operations (``batch_size % 128 == 0`` is
+                recommended for 128-lane GPU/TPU alignment)
             value_class: Class to use for storing values (must implement default())
+            key_dtype: Floating-point key dtype (defaults to ``jnp.float32`` for
+                native 32-bit VPU arithmetic and 2^24 integer precision)
 
         Returns:
             BGPQ: A new priority queue instance initialized with empty storage
@@ -136,8 +141,6 @@ class BGPQ:
         Args:
             blockk: Block keys array
             blockv: Block values
-            bufferk: Buffer keys array
-            bufferv: Buffer values
 
         Returns:
             tuple containing:

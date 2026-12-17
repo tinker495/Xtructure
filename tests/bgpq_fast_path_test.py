@@ -58,6 +58,8 @@ def test_sorted_insert_matches_regular_insert_for_sorted_batches():
 
 
 def test_empty_merge_buffer_stashes_partial_block_without_overflow():
+    # Author: tinker495. Align key_buffer/val_buffer to (batch_size,) with a trailing
+    # +inf slot so merge_buffer keeps 2 * batch_size aligned runs on GPU and TPU.
     batch_size = 4
     heap = BGPQ.build(16, batch_size, HeapValueABC, jnp.float32)
     block_key = jnp.array([4.0, 5.0, jnp.inf, jnp.inf], dtype=jnp.float32)
@@ -69,7 +71,7 @@ def test_empty_merge_buffer_stashes_partial_block_without_overflow():
     assert not overflow
     assert heap.buffer_size == 2
     assert jnp.all(jnp.isinf(out_key))
-    assert jnp.all(heap.key_buffer == jnp.array([4.0, 5.0, jnp.inf]))
+    assert jnp.all(heap.key_buffer == jnp.array([4.0, 5.0, jnp.inf, jnp.inf]))
 
 
 def test_empty_merge_buffer_overflows_full_block_without_reordering():

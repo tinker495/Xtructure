@@ -11,7 +11,6 @@ import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.protocol import Xtructurable
-from ..numpy import where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
     _check_probe_matches_inputs,
@@ -38,8 +37,7 @@ def _hashtable_lookup_internal(
     capacity = jnp.asarray(table._capacity, dtype=SIZE_DTYPE)
     mask = capacity - SIZE_DTYPE(1)
 
-    slot_offsets = jnp.arange(bucket_size, dtype=SLOT_IDX_DTYPE)
-    slot_offsets_u32 = slot_offsets.astype(SIZE_DTYPE)
+    slot_offsets_u32 = jnp.arange(bucket_size, dtype=SIZE_DTYPE)
     bucket_size_u32 = SIZE_DTYPE(bucket_size)
 
     def _cond(val: tuple[BucketIdx, jax.Array, jax.Array]) -> jax.Array:
@@ -51,17 +49,16 @@ def _hashtable_lookup_internal(
     ) -> tuple[BucketIdx, jax.Array, jax.Array]:
         idx, found, probes = val
         bucket_idx = jnp.asarray(idx.index, dtype=SIZE_DTYPE)
-        filled_limit = table.bucket_fill_levels[bucket_idx].astype(SLOT_IDX_DTYPE)
-        filled_limit_u32 = filled_limit.astype(SIZE_DTYPE)
+        filled_limit_u32 = table.bucket_fill_levels[bucket_idx]
 
         flat_indices = bucket_idx * bucket_size_u32 + slot_offsets_u32
         stored_fps = table.fingerprints[flat_indices]
 
-        is_filled = slot_offsets < filled_limit
+        is_filled = slot_offsets_u32 < filled_limit_u32
         fp_matches = jnp.logical_and(is_filled, stored_fps == input_fingerprint)
         has_fp_match = jnp.any(fp_matches)
-        first_match_slot = jnp.argmax(fp_matches).astype(SLOT_IDX_DTYPE)
-        candidate_flat = bucket_idx * bucket_size_u32 + first_match_slot.astype(SIZE_DTYPE)
+        first_match_slot = jnp.argmax(fp_matches).astype(SIZE_DTYPE)
+        candidate_flat = bucket_idx * bucket_size_u32 + first_match_slot
 
         def _compare_first() -> chex.Array:
             return jnp.asarray(table.table[candidate_flat] == input, dtype=jnp.bool_)
@@ -70,36 +67,36 @@ def _hashtable_lookup_internal(
             has_fp_match, jax.lax.cond(has_fp_match, _compare_first, lambda: jnp.bool_(False))
         )
 
-        other_fp_matches = jnp.logical_and(fp_matches, slot_offsets != first_match_slot)
+        other_fp_matches = jnp.logical_and(fp_matches, slot_offsets_u32 != first_match_slot)
         need_fallback = jnp.logical_and(~found_fast, jnp.any(other_fp_matches))
 
         def _fallback_scan() -> tuple[chex.Array, chex.Array]:
             def _check_slot(off: chex.Array, match: chex.Array) -> chex.Array:
-                flat = bucket_idx * bucket_size_u32 + off.astype(SIZE_DTYPE)
+                flat = bucket_idx * bucket_size_u32 + off
                 return jax.lax.cond(
                     match,
                     lambda: jnp.asarray(table.table[flat] == input, dtype=jnp.bool_),
                     lambda: jnp.bool_(False),
                 )
 
-            slot_equals = jax.vmap(_check_slot)(slot_offsets, other_fp_matches)
+            slot_equals = jax.vmap(_check_slot)(slot_offsets_u32, other_fp_matches)
             found_in_bucket = jnp.any(slot_equals)
-            match_slot = jnp.argmax(slot_equals).astype(SLOT_IDX_DTYPE)
+            match_slot = jnp.argmax(slot_equals).astype(SIZE_DTYPE)
             return found_in_bucket, match_slot
 
         found_fb, match_fb = jax.lax.cond(
             need_fallback,
             _fallback_scan,
-            lambda: (jnp.bool_(False), SLOT_IDX_DTYPE(0)),
+            lambda: (jnp.bool_(False), SIZE_DTYPE(0)),
         )
 
         new_found = jnp.logical_or(found_fast, found_fb)
-        match_slot = jnp.where(found_fast, first_match_slot, match_fb).astype(SLOT_IDX_DTYPE)
+        match_slot = jnp.where(found_fast, first_match_slot, match_fb)
 
         bucket_full = filled_limit_u32 == bucket_size_u32
         should_stop = jnp.logical_or(new_found, jnp.logical_not(bucket_full))
 
-        out_slot = jnp.where(new_found, match_slot, filled_limit).astype(SLOT_IDX_DTYPE)
+        out_slot = jnp.where(new_found, match_slot, filled_limit_u32).astype(SLOT_IDX_DTYPE)
         next_bucket = (bucket_idx + probe_step) & mask
 
         updated_idx = BucketIdx(
@@ -157,23 +154,25 @@ def _hashtable_lookup_parallel_internal(
     mask = capacity - SIZE_DTYPE(1)
     probe_steps = jnp.asarray(probe_steps, dtype=SIZE_DTYPE)
     bucket_size_u32 = SIZE_DTYPE(bucket_size)
-    slot_offsets = jnp.arange(bucket_size, dtype=SLOT_IDX_DTYPE)
-    slot_offsets_u32 = slot_offsets.astype(SIZE_DTYPE)
+    slot_offsets_u32 = jnp.arange(bucket_size, dtype=SIZE_DTYPE)
 
+    bucket_indices = jnp.asarray(idxs.index, dtype=SIZE_DTYPE)
+    out_slots = jnp.asarray(idxs.slot_index, dtype=SIZE_DTYPE)
+    cur_slot = jnp.zeros(inputs.shape, dtype=SIZE_DTYPE)
     probes = jnp.zeros(inputs.shape, dtype=SIZE_DTYPE)
 
-    def _cond(val: tuple[BucketIdx, jax.Array, jax.Array, jax.Array]) -> jax.Array:
-        _, _, _, active = val
+    def _cond(
+        val: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> jax.Array:
+        _, _, _, _, active, _ = val
         return jnp.any(active)
 
     def _body(
-        val: tuple[BucketIdx, jax.Array, jax.Array, jax.Array],
-    ) -> tuple[BucketIdx, jax.Array, jax.Array, jax.Array]:
-        idxs, founds, probes, active = val
+        val: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        bucket_indices, out_slots, founds, probes, active, cur_slot = val
 
-        bucket_indices = jnp.asarray(idxs.index, dtype=SIZE_DTYPE)
-        filled_limits = table.bucket_fill_levels[bucket_indices].astype(SLOT_IDX_DTYPE)
-        filled_limits_u32 = filled_limits.astype(SIZE_DTYPE)
+        filled_limits = table.bucket_fill_levels[bucket_indices]
         under_limit = probes < max_probes_u32
 
         step_active = jnp.logical_and(active, jnp.logical_and(~founds, under_limit))
@@ -181,15 +180,18 @@ def _hashtable_lookup_parallel_internal(
         flat_indices = bucket_indices[:, None] * bucket_size_u32 + slot_offsets_u32[None, :]
         stored_fps = table.fingerprints[flat_indices]
 
-        is_filled = slot_offsets[None, :] < filled_limits[:, None]
+        is_filled = jnp.logical_and(
+            slot_offsets_u32[None, :] >= cur_slot[:, None],
+            slot_offsets_u32[None, :] < filled_limits[:, None],
+        )
         fp_matches = jnp.logical_and(
             jnp.logical_and(is_filled, stored_fps == fingerprints[:, None]),
             step_active[:, None],
         )
 
         has_fp_match_row = jnp.any(fp_matches, axis=1)
-        first_match_slot = jnp.argmax(fp_matches, axis=1).astype(SLOT_IDX_DTYPE)
-        candidate_flat = bucket_indices * bucket_size_u32 + first_match_slot.astype(SIZE_DTYPE)
+        first_match_slot = jnp.argmax(fp_matches, axis=1).astype(SIZE_DTYPE)
+        candidate_flat = bucket_indices * bucket_size_u32 + first_match_slot
 
         def _maybe_compare(has_match: jax.Array, flat: jax.Array, inp: Xtructurable) -> jax.Array:
             return jax.lax.cond(
@@ -202,61 +204,55 @@ def _hashtable_lookup_parallel_internal(
             jnp.logical_and(step_active, has_fp_match_row), candidate_flat, inputs
         )
 
+        # On a false-positive fingerprint collision, advance cur_slot inside the same
+        # bucket instead of gathering the entire B x K bucket payload up front.
         other_fp_matches = jnp.logical_and(
             fp_matches,
-            slot_offsets[None, :] != first_match_slot[:, None],
+            slot_offsets_u32[None, :] > first_match_slot[:, None],
         )
-        need_fallback = jnp.logical_and(~found_fast, jnp.any(other_fp_matches, axis=1))
-
-        # Unconditional: when need_fallback is all-False the masking below
-        # yields exactly (all-False, 0) — same as the old lax.cond false
-        # branch — and skipping the cond avoids a per-round D2H sync of its
-        # scalar predicate, which costs far more than this gather.
-        bucket_vals = table.table[flat_indices]
-        value_equals = jax.vmap(lambda bv, inp: jax.vmap(lambda s: s == inp)(bv))(
-            bucket_vals, inputs
+        retry_same_bucket = jnp.logical_and(
+            step_active, jnp.logical_and(~found_fast, jnp.any(other_fp_matches, axis=1))
         )
-        match_found = jnp.logical_and(value_equals, other_fp_matches)
-        match_found = jnp.logical_and(match_found, need_fallback[:, None])
-        found_fb = jnp.any(match_found, axis=1)
-        idx_fb = jnp.argmax(match_found, axis=1).astype(SLOT_IDX_DTYPE)
+        bucket_done = jnp.logical_and(step_active, ~retry_same_bucket)
 
-        new_founds_in_bucket = jnp.logical_or(found_fast, found_fb)
-        founds = jnp.logical_or(founds, new_founds_in_bucket)
+        founds = jnp.logical_or(founds, found_fast)
+        probes = probes + bucket_done.astype(SIZE_DTYPE) * bucket_size_u32
 
-        match_slot = jnp.where(found_fast, first_match_slot, idx_fb).astype(SLOT_IDX_DTYPE)
-
-        bucket_full = filled_limits_u32 == bucket_size_u32
-
-        out_slot = jnp.where(new_founds_in_bucket, match_slot, filled_limits).astype(SLOT_IDX_DTYPE)
-
-        probes = probes + step_active.astype(SIZE_DTYPE) * bucket_size_u32
+        bucket_full = filled_limits == bucket_size_u32
         under_limit_next = probes < max_probes_u32
-
-        continue_mask = jnp.logical_and(
-            step_active,
-            jnp.logical_and(~new_founds_in_bucket, jnp.logical_and(bucket_full, under_limit_next)),
+        advance_bucket = jnp.logical_and(
+            bucket_done,
+            jnp.logical_and(~found_fast, jnp.logical_and(bucket_full, under_limit_next)),
         )
 
         next_bucket_indices = (bucket_indices + probe_steps) & mask
-        updated_idxs = BucketIdx(
-            index=jnp.where(continue_mask, next_bucket_indices, bucket_indices).astype(SIZE_DTYPE),
-            slot_index=jnp.where(continue_mask, SLOT_IDX_DTYPE(0), out_slot),
+        new_bucket_indices = jnp.where(advance_bucket, next_bucket_indices, bucket_indices)
+        new_cur_slot = jnp.where(
+            retry_same_bucket,
+            first_match_slot + SIZE_DTYPE(1),
+            jnp.where(advance_bucket, SIZE_DTYPE(0), cur_slot),
         )
-        idxs = where_no_broadcast(step_active, updated_idxs, idxs)
+        finished_slot = jnp.where(found_fast, first_match_slot, filled_limits)
+        new_out_slots = jnp.where(
+            jnp.logical_and(bucket_done, ~advance_bucket),
+            finished_slot,
+            jnp.where(advance_bucket, SIZE_DTYPE(0), out_slots),
+        )
 
-        active = continue_mask
-        return idxs, founds, probes, active
+        bucket_indices = jnp.where(step_active, new_bucket_indices, bucket_indices)
+        out_slots = jnp.where(step_active, new_out_slots, out_slots)
+        cur_slot = jnp.where(step_active, new_cur_slot, cur_slot)
+        active = jnp.logical_or(retry_same_bucket, advance_bucket)
+        return bucket_indices, out_slots, founds, probes, active, cur_slot
 
     # A round with active all-False leaves the carry bit-identical (every
-    # update is masked by step_active/continue_mask), so unconditionally
-    # unrolling the first rounds preserves the while_loop semantics exactly
-    # while skipping their host-synced loop-predicate checks.
-    val = (idxs, founds, probes, active)
+    # update is masked by step_active), so unconditionally unrolling the first
+    # rounds preserves while_loop semantics while skipping host-synced checks.
+    val = (bucket_indices, out_slots, founds, probes, active, cur_slot)
     for _ in range(_PROLOGUE_PROBE_ROUNDS):
         val = _body(val)
-    idxs, founds, _, _ = jax.lax.while_loop(_cond, _body, val)
-    return idxs, founds
+    bucket_indices, out_slots, founds, _, _, _ = jax.lax.while_loop(_cond, _body, val)
+    return BucketIdx(index=bucket_indices, slot_index=out_slots.astype(SLOT_IDX_DTYPE)), founds
 
 
 def _empty_lookup_result(

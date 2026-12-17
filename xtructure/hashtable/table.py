@@ -39,6 +39,8 @@ def _hashtable_build_jit(
     hash_size_multiplier: int = 2,
     max_probes: int | None = None,
 ) -> "HashTable":
+    if not (1 <= bucket_size <= 255):
+        raise ValueError(f"bucket_size must be in [1, 255], got {bucket_size}")
     _target_cap = int(hash_size_multiplier * capacity / bucket_size)
     if _target_cap <= 1:
         _capacity = 1
@@ -50,7 +52,7 @@ def _hashtable_build_jit(
         max_probes = _capacity * bucket_size
 
     table = dataclass.default(((_capacity + 1) * bucket_size,))
-    bucket_fill_levels = jnp.zeros((_capacity + 1), dtype=jnp.uint8)
+    bucket_fill_levels = jnp.zeros((_capacity + 1,), dtype=SIZE_DTYPE)
     fingerprints = jnp.zeros(((_capacity + 1) * bucket_size,), dtype=jnp.uint32)
     return HashTable(
         seed=seed,

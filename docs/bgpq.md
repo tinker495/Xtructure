@@ -19,7 +19,7 @@ class MyHeapItem(Xtructurable):
 # 1. Build a BGPQ
 #    BGPQ.build(total_size, batch_size, value_class)
 pq_total_size = 2000  # Max number of items
-pq_batch_size = 64  # Items to insert/delete per operation
+pq_batch_size = 128  # Items per operation (multiples of 128 align GPU/TPU lanes)
 priority_queue = BGPQ.build(pq_total_size, pq_batch_size, MyHeapItem)
 # Note: MyHeapItem (the class itself) is passed.
 
@@ -30,7 +30,7 @@ print(
 # 2. Prepare keys and values to insert
 num_items_to_insert_pq = 150
 prng_key = jax.random.PRNGKey(10)
-keys_for_pq = jax.random.uniform(prng_key, (num_items_to_insert_pq,)).astype(jnp.float16)
+keys_for_pq = jax.random.uniform(prng_key, (num_items_to_insert_pq,)).astype(jnp.float32)
 prng_key, subkey = jax.random.split(prng_key)
 values_for_pq = MyHeapItem.random(shape=(num_items_to_insert_pq,), key=subkey)
 
@@ -79,11 +79,11 @@ else:
 
 *   **Batched Operations**: All operations (insert, delete_mins) are designed to work on batches of data of size `batch_size`.
 *   **Static config fields**: `BGPQ` is a `@base_dataclass` with `static_fields` including `batch_size`/`branch_size`/`max_size`, so internal JIT code treats them as compile-time metadata. Keep these as Python `int` values (hashable), not JAX arrays.
-*   **`BGPQ.build(total_size, batch_size, value_class, key_dtype=jnp.float16)`**:
+*   **`BGPQ.build(total_size, batch_size, value_class, key_dtype=jnp.float32)`**:
     *   `total_size`: Desired maximum capacity. The actual `max_size` of the queue might be slightly larger to be an exact multiple of `batch_size` (calculated as `ceil(total_size / batch_size) * batch_size`).
-    *   `batch_size`: The fixed size for all batch operations.
+    *   `batch_size`: The fixed size for all batch operations. Choosing `batch_size % 128 == 0` aligns GPU warpgroups and TPU 128-lane vector registers so buffer merges operate on aligned `2 * batch_size` blocks.
     *   `value_class`: The *class* of your custom `Xtructurable` subclass used for storing values in the queue. This class must have a `.default()` method.
-    *   `key_dtype`: Dtype for keys; defaults to `jnp.float16`.
+    *   `key_dtype`: Dtype for keys; defaults to `jnp.float32` (native 32-bit VPU arithmetic, exact integer representation up to `2^24`, and SparseCore 32-bit compatibility). Callers targeting tighter GPU bandwidth may pass `jnp.float16` explicitly. Public insert and merge entry points cast incoming keys to `key_dtype` so internal stores and buffers remain dtype-consistent.
 *   **`BGPQ.make_batched(keys, values, batch_size)`**: (Static method)
     *   A crucial helper to prepare data for `BGPQ.insert()`. It takes a chunk of keys and corresponding values and pads them to the required `batch_size`.
     *   Keys are padded with `jnp.inf`.
@@ -103,6 +103,6 @@ else:
 *   **`BGPQ.delete_mins(heap)`**:
     *   Returns the modified queue, a batch of `batch_size` smallest keys, and their corresponding values.
     *   **Important**: If the queue contains fewer than `batch_size` items, the returned `min_keys` and `min_values` arrays will be padded (keys with `jnp.inf`, values with their defaults). You **must** use a filter like `valid_mask = jnp.isfinite(min_keys)` to identify and use only the actual (non-padded) items returned.
-*   **Internal Structure**: The BGPQ maintains a min-heap structure. This heap is composed of multiple sorted blocks, each of size `batch_size`, allowing for efficient batched heap operations.
+*   **Internal Structure**: The BGPQ maintains a min-heap structure. This heap is composed of multiple sorted blocks, each of size `batch_size`, allowing for efficient batched heap operations. Its staging buffer (`key_buffer` / `val_buffer`) is also sized to `batch_size` while holding at most `batch_size - 1` active entries (with at least one trailing `+inf` slot), so block-buffer merges operate on `2 * batch_size` aligned arrays.
     *   Merging two sorted blocks keeps the left block first on ties, including `+inf` padding. The same permutation reorders the values. This local ordering does not imply FIFO removal across the whole queue.
     *   On CUDA GPUs with compute capability 8.0 or newer and JAX 0.12.1 or newer, Mosaic GPU merges nonempty blocks of matching `float16` or `float32` keys with a combined length of at least 512. Each lane finds its key's position in the opposite block. Other targets, smaller inputs and other dtypes use a stable XLA sort. An empty block needs no sorting.
