@@ -329,7 +329,7 @@ class AggState(Xtructurable):
 
 
 # Packed-first usage (recommended for memory efficiency):
-p = AggState.Packed.default()  # AggStatePacked(words=uint32[...], tail=uint8[0..2])
+p = AggState.Packed.default()  # One words array with a type-specific dtype and shape.
 
 # Unpack view only when needed (observation/transition):
 u = p.unpacked  # AggStateUnpacked view (default dtypes: bool/uint8/uint32)
@@ -342,6 +342,49 @@ codes_some = p.unpack_field("codes", indices=[0, 2])  # returns batch + (2,)
 # If you already have a logical instance and want to store it compactly:
 p2 = AggState.default().packed
 ```
+
+### Aggregate storage and migration
+
+GPU and TPU use the same layout. Each generated `Packed` has one unsigned array
+named `words`. All batch axes precede its intrinsic axes. Flatten only the
+intrinsic axes in row-major order to read the words, least significant bits first.
+The type chooses the first matching row below, with `T` equal to the sum of the
+declared bit counts across all values.
+
+| Total bits | Word dtype | Intrinsic shape |
+| --- | --- | --- |
+| 1–8 | `uint8` | `()` |
+| 9–16 | `uint16` | `()` |
+| 33–48 | `uint16` | `(3, 1)` |
+| 65–72 | `uint8` | `(3, 3)` |
+| `33 <= T % 64 <= 48` | `uint8` | `(ceil(T / 8), 1)` |
+| All other sizes, including zero | `uint32` | `(ceil(T / 32), 1)` |
+
+Use `AggState.bitpack_schema()` or `AggState.Packed.bitpack_schema()` before
+constructing raw storage. Both report `storage_dtype`, `storage_intrinsic_shape`,
+and the actual `words_len` and `storage_bytes`. The compatibility field
+`words_all_len` counts 32-bit words needed for the payload. `tail_bytes` is zero.
+For example, 35 payload bits need five bytes and occupy six bytes in memory.
+
+If a multi-axis batch will be stored between JIT calls, returning
+`batch.packed.flatten()` can reduce padding on short batch axes. For example,
+it turns a `(2, 64)` batch into 128 rows and preserves the word axes. Restore
+the batch with `rows.reshape((2, 64))` before decoding. Keep the original axes
+when their shape is part of the caller's interface.
+
+Replace direct access to the old `tail` field with `unpack_field` for logical
+values. For raw storage, use `Packed(words=...)` with the new dtype and shape.
+Recreate in-memory objects or transfer them through NPZ files before upgrading.
+
+The NPZ reader accepts the previous `words` and `tail` pair, including empty
+arrays. It preserves all stored bits and fills additional bytes with zeros.
+Saving a value produced by `.packed` still writes the old pair. When a raw word
+contains nonzero bytes beyond the old representation, the writer uses only
+`__xtructure_aggregate_v2__` for that path. Reading such a file requires the new
+reader. Each nested packed object can use its own format. Both formats use
+little-endian words and apply with either value of the `packed` option.
+
+### Generated class names
 
 Aggregate bitpacking also reserves generated module-level names so IO metadata can round-trip generated classes:
 

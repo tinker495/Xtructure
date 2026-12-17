@@ -1,7 +1,7 @@
 """Aggregate bitpacking across fields of a dataclass.
 
 The class transformation adds a `.packed` property that returns a packed representation
-containing a word-aligned `uint32` stream plus an optional `uint8` tail, and a
+containing a single array of unsigned words chosen from the type layout, and a
 `.unpacked` property on the packed representation that reconstructs a logical view.
 
 Opt in via `class State(Xtructurable, bitpack="aggregate"):`.
@@ -15,9 +15,8 @@ Rules:
 from __future__ import annotations
 
 import math
-from typing import Any, Type, TypeVar
+from typing import Any, TypeVar
 
-import jax
 import jax.numpy as jnp
 
 from xtructure.core.field_descriptors import FieldDescriptor
@@ -77,7 +76,7 @@ def _build_view_types(root_cls: type) -> dict[type, type]:
     return view_cache
 
 
-def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
+def add_aggregate_bitpack(cls: type[T]) -> type[T]:
     aggregate = get_type_layout(cls).aggregate_bitpack
     if not aggregate.eligible:
         reason = aggregate.reason or "aggregate_bitpack is not eligible for this type."
@@ -86,31 +85,9 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
         raise ValueError(reason)
     specs = aggregate.leaves
     by_path: dict[tuple[str, ...], AggregateLeafLayout] = {s.path: s for s in specs}
-    total_bits = int(aggregate.total_bits)
-    words_all_len = aggregate.words_all_len
-    stored_words_len = aggregate.stored_words_len
-    tail_bytes = aggregate.tail_bytes
-
-    # Build a Packed class with a uint32 word-stream plus optional uint8 tail.
+    dtype = aggregate.storage_dtype
+    intrinsic = aggregate.storage_intrinsic_shape
     packed_name = f"{cls.__name__}Packed"
-
-    Packed = type(
-        packed_name,
-        (AggregateStorage, Xtructurable),
-        {
-            "__module__": cls.__module__,
-            "_aggregate_layout": aggregate,
-            "__annotations__": {
-                "words": FieldDescriptor.tensor(
-                    dtype=jnp.uint32, shape=(stored_words_len,), fill_value=0
-                ),
-                "tail": FieldDescriptor.tensor(dtype=jnp.uint8, shape=(tail_bytes,), fill_value=0),
-            },
-        },
-    )
-
-    register_generated_class(Packed, role=GENERATED_PACKED_ROLE)
-
     view_types = _build_view_types(cls)
 
     def packed_prop(self):
@@ -119,32 +96,22 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
         arrays = tuple(
             jnp.asarray(get_path_value(self, s.path)).reshape(n, s.nvalues) for s in specs
         )
-        words = pack_aggregate_words(arrays, specs, jnp.uint32)
-        if tail_bytes:
-            shifts = jnp.arange(tail_bytes, dtype=jnp.uint32) * 8
-            tail = (words[:, -1:] >> shifts).astype(jnp.uint8).reshape(batch + (tail_bytes,))
-        else:
-            tail = jnp.zeros(batch + (0,), dtype=jnp.uint8)
-        return Packed(
-            words=words[:, :stored_words_len].reshape(batch + (stored_words_len,)), tail=tail
-        )
-
-    setattr(cls, "Packed", Packed)
-    setattr(cls, "packed", property(packed_prop))
+        words = pack_aggregate_words(arrays, specs, dtype)
+        return Packed(words=words.reshape(batch + intrinsic))
 
     def bitpack_schema(cls_: type) -> dict[str, object]:
         """Return a plain-Python description of the aggregate bitpacking layout."""
-        storage_bytes = int(stored_words_len * 4 + tail_bytes)
-        payload_bytes = int(ceil_div(total_bits, 8))
         return {
             "mode": "aggregate",
             "class": f"{cls.__module__}.{cls.__name__}",
-            "total_bits": int(total_bits),
-            "payload_bytes": payload_bytes,
-            "storage_bytes": storage_bytes,
-            "words_all_len": int(words_all_len),
-            "words_len": int(stored_words_len),
-            "tail_bytes": int(tail_bytes),
+            "total_bits": aggregate.total_bits,
+            "payload_bytes": ceil_div(aggregate.total_bits, 8),
+            "storage_bytes": aggregate.storage_bytes,
+            "storage_dtype": dtype.name,
+            "storage_intrinsic_shape": intrinsic,
+            "words_all_len": aggregate.words_all_len,
+            "words_len": aggregate.words_len,
+            "tail_bytes": 0,
             "fields": [
                 {
                     "path": ".".join(s.path),
@@ -160,34 +127,13 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
             ],
         }
 
-    setattr(cls, "bitpack_schema", classmethod(bitpack_schema))
-
-    def _words_all_from_packed(packed: Any) -> jax.Array:
-        """Return (flat_n, words_all_len) uint32 words, reconstructing last word from tail if needed."""
-        flat_n = math.prod(packed.shape)
-        words = jnp.asarray(packed.words, dtype=jnp.uint32).reshape((flat_n, stored_words_len))
-        if tail_bytes == 0:
-            return words
-
-        tail = jnp.asarray(packed.tail, dtype=jnp.uint8).reshape((flat_n, tail_bytes))
-        last = jnp.uint32(0)
-        for i in range(tail_bytes):
-            last = last | (tail[:, i].astype(jnp.uint32) << jnp.uint32(8 * i))
-        if stored_words_len:
-            return jnp.concatenate([words, last[:, None]], axis=1)
-        return last[:, None]
-
     def unpacked_prop(self):
-        words = _words_all_from_packed(self)
+        words = self.words.reshape(math.prod(self.shape), aggregate.words_len)
         decoded = {
             s.path: unpack_aggregate_field(words, s).reshape(self.shape + s.unpacked_shape)
             for s in specs
         }
         return build_instance_from_leaf_values(cls, decoded, type_map=view_types)
-
-    setattr(Packed, "unpacked", property(unpacked_prop))
-
-    setattr(Packed, "bitpack_schema", classmethod(bitpack_schema))
 
     def unpack_field(
         self,
@@ -227,7 +173,8 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
         elif indices is not None:
             indices = jnp.asarray(indices, dtype=jnp.int32).reshape(-1)
 
-        values = unpack_aggregate_field(_words_all_from_packed(self), spec, indices)
+        words = self.words.reshape(math.prod(self.shape), aggregate.words_len)
+        values = unpack_aggregate_field(words, spec, indices)
         shape = spec.unpacked_shape if indices is None else (values.shape[1],)
         out = values.reshape(self.shape + shape)
         if dtype_policy == "declared":
@@ -238,8 +185,6 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
                 context=f"unpacking {packed_name}.{name}",
             )
         return out
-
-    setattr(Packed, "unpack_field", unpack_field)
 
     def unpack(self, *, dtype_policy: str = "default"):
         """Unpack the aggregated byte-stream.
@@ -263,6 +208,25 @@ def add_aggregate_bitpack(cls: Type[T]) -> Type[T]:
         """Backward-compatible alias for `unpack(dtype_policy="declared")`."""
         return self.unpack(dtype_policy="declared")
 
-    setattr(Packed, "as_original", as_original)
-    setattr(Packed, "unpack", unpack)
+    Packed = type(
+        packed_name,
+        (AggregateStorage, Xtructurable),
+        {
+            "__module__": cls.__module__,
+            "_aggregate_layout": aggregate,
+            "__annotations__": {
+                "words": FieldDescriptor.tensor(dtype=dtype.type, shape=intrinsic, fill_value=0),
+            },
+            "bitpack_schema": classmethod(bitpack_schema),
+            "unpacked": property(unpacked_prop),
+            "unpack_field": unpack_field,
+            "unpack": unpack,
+            "as_original": as_original,
+        },
+        bitpack="off",
+    )
+    register_generated_class(Packed, role=GENERATED_PACKED_ROLE)
+    setattr(cls, "Packed", Packed)
+    setattr(cls, "packed", property(packed_prop))
+    setattr(cls, "bitpack_schema", classmethod(bitpack_schema))
     return cls

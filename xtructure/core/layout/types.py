@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import math
 from typing import Any, ClassVar, Literal
+
+import numpy as np
 
 from xtructure.core.structuredtype import StructuredType
 
@@ -144,9 +147,17 @@ class AggregateBitpackLayout:
     leaves: tuple[AggregateLeafLayout, ...]
     total_bits: int
     words_all_len: int
-    stored_words_len: int
-    tail_bytes: int
+    storage_dtype: np.dtype
+    storage_intrinsic_shape: tuple[int, ...]
     view_fields_by_owner: tuple[tuple[type, tuple[AggregateViewFieldLayout, ...]], ...]
+
+    @property
+    def words_len(self) -> int:
+        return math.prod(self.storage_intrinsic_shape)
+
+    @property
+    def storage_bytes(self) -> int:
+        return self.words_len * self.storage_dtype.itemsize
 
     def view_fields_for(self, owner_type: type) -> tuple[AggregateViewFieldLayout, ...]:
         return _lookup_or_default(self.view_fields_by_owner, owner_type, ())

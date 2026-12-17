@@ -33,9 +33,38 @@ def _bitpack_keys(full_key: str) -> Tuple[str, str, str]:
     return data_key, shape_key, bits_key
 
 
+def _v1_lengths(layout: AggregateBitpackLayout) -> tuple[int, int]:
+    """Old archives split the last word only when it fits in one or two bytes."""
+    remainder = layout.total_bits % 32
+    if 0 < remainder <= 16:
+        return layout.words_all_len - 1, (remainder + 7) // 8
+    return layout.words_all_len, 0
+
+
+def _save_aggregate(
+    value: np.ndarray, layout: AggregateBitpackLayout, key: str
+) -> dict[str, np.ndarray]:
+    prefix = key.removesuffix("words")
+    word_count, tail_bytes = _v1_lengths(layout)
+    leading = value.shape[: value.ndim - len(layout.storage_intrinsic_shape)]
+    words = np.asarray(value, dtype=layout.storage_dtype.newbyteorder("<"))
+    raw = np.ascontiguousarray(words).reshape(leading + (layout.words_len,)).view(np.uint8)
+    split = 4 * word_count
+    end = split + tail_bytes
+    # Raw constructors can set unused high bytes. Never truncate them for an old reader.
+    if raw[..., end:].any():
+        return {prefix + _AGGREGATE_KEY: words}
+    return {
+        key: raw[..., :split].view("<u4"),
+        prefix + "tail": raw[..., split:end],
+    }
+
+
 def _flatten_leaf_for_save(
     value: Any, leaf: LeafLayout, full_key: str, *, packed: bool
 ) -> Dict[str, np.ndarray]:
+    if leaf.aggregate_storage is not None:
+        return _save_aggregate(np.asarray(value), leaf.aggregate_storage, full_key)
     if hasattr(value, "shape") and hasattr(value, "dtype"):
         # Layout owns the IO double-pack policy: packed field byte streams expose
         # `io_pack_bits=None`, while ordinary bit-width-constrained leaves expose
@@ -127,18 +156,32 @@ def _archive_array(
 
 def _load_aggregate(
     leaf: LeafLayout, layout: AggregateBitpackLayout, data: Mapping[str, np.ndarray]
-) -> tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     prefix = leaf.dotted_path.removesuffix("words")
-    if prefix + _AGGREGATE_KEY in data:
-        raise ValueError(f"'{leaf.dotted_path}' requires a reader with aggregate v2 support.")
+    key = prefix + _AGGREGATE_KEY
+    if key in data:
+        if leaf.dotted_path in data or prefix + "tail" in data:
+            raise ValueError(f"Mixed v1 and v2 aggregate keys for '{leaf.dotted_path}'.")
+        return _archive_array(
+            data, key, layout.storage_dtype.newbyteorder("<"), leaf.intrinsic_shape
+        )
+
+    word_count, tail_bytes = _v1_lengths(layout)
     parent = leaf.parent_intrinsic_shape
-    words = _archive_array(
-        data, prefix + "words", np.dtype("<u4"), parent + (layout.stored_words_len,)
-    )
-    tail = _archive_array(data, prefix + "tail", np.dtype("u1"), parent + (layout.tail_bytes,))
-    if words.shape[:-1] != tail.shape[:-1]:
+    words = _archive_array(data, leaf.dotted_path, np.dtype("<u4"), parent + (word_count,))
+    tail = _archive_array(data, prefix + "tail", np.dtype("u1"), parent + (tail_bytes,))
+    leading = words.shape[:-1]
+    if leading != tail.shape[:-1]:
         raise ValueError(f"'{leaf.dotted_path}' and '{prefix}tail' have different batch shapes.")
-    return words, tail
+
+    # Preserve the complete last v1 byte, including inactive bits.
+    raw = np.zeros(leading + (layout.storage_bytes,), dtype=np.uint8)
+    split = 4 * word_count
+    raw[..., :split] = np.ascontiguousarray(words).view(np.uint8)
+    raw[..., split : split + tail_bytes] = tail
+    return raw.view(layout.storage_dtype.newbyteorder("<")).reshape(
+        leading + layout.storage_intrinsic_shape
+    )
 
 
 def _unflatten_data_for_load(cls: type, data: Mapping[str, np.ndarray]) -> Xtructurable:
@@ -147,15 +190,14 @@ def _unflatten_data_for_load(cls: type, data: Mapping[str, np.ndarray]) -> Xtruc
     storage: dict[tuple[str, ...], np.ndarray] = {}
     batch = None
     for leaf in leaves:
-        if leaf.aggregate_storage is None or leaf.name != "words":
+        if leaf.aggregate_storage is None:
             continue
-        words, tail = _load_aggregate(leaf, leaf.aggregate_storage, data)
+        words = _load_aggregate(leaf, leaf.aggregate_storage, data)
         shape = words.shape[: words.ndim - len(leaf.intrinsic_shape)]
         if batch is not None and shape != batch:
             raise ValueError(f"'{leaf.dotted_path}' expected batch shape {batch}, got {shape}.")
         batch = shape
         storage[leaf.path] = words
-        storage[leaf.path[:-1] + ("tail",)] = tail
 
     leaf_values = {
         leaf.path: (
