@@ -29,7 +29,9 @@ benchmarking or submitting the change. Before sign-off, apply the
 This repository owns its dependency updates and CI configuration. Git
 dependencies on related repositories always track `@main`; `uv.lock` records
 the resolved commits and `.github/scripts/check_runtime_contracts.py` verifies
-default Linux CUDA packaging, export resolution, and lockfile contracts in CI.
+separated accelerator packaging (`jax` base with `cuda`/`tpu` extras, local
+`uv sync` defaulting to Linux `cuda` via `default-groups`), export resolution,
+and lockfile contracts in CI.
 A sibling editable checkout is not required.
 
 Run the existing lint/format hooks, ty new-diagnostics comparison, and CPU

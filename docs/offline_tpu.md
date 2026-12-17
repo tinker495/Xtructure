@@ -7,29 +7,39 @@ about timing, peak memory or correctness on physical TPU hardware.
 
 ## Keep the compiler separate from CUDA
 
-Run these commands on Linux from the directory containing the `Xtructure/`
-checkout. The default Linux package includes CUDA even when selecting the
-TPU extra. Create a fresh environment, install the CPU and TPU dependencies
-explicitly, then attach the checkout without resolving its dependencies again.
+`xtructure` exposes a single package, runtime path, and public API across GPU, TPU, and CPU. Accelerator backend plugins live in separate optional extras (`xtructure[cuda]` vs. `xtructure[tpu]`), so installing only `xtructure[tpu]` or plain `xtructure` (without `[cuda]`) never pulls `jax-cuda*` or `nvidia-*` wheels:
+
+| Environment | Recommended install command |
+| --- | --- |
+| Linux GPU (CUDA) | `pip install "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| Cloud TPU VM (fresh environment) | `pip install "xtructure[tpu] @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| Pre-installed TPU JAX (Kaggle `v5e-8`, Colab `v5e-1` / `v6e-1`) | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| CPU / macOS / Windows | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
+
+For pre-installed TPU notebooks whose runtime already ships `jax>=0.11.2` and `libtpu`, plain `xtructure` reuses the existing TPU JAX runtime directly; if the pre-installed JAX release is older than `0.11.2`, install `xtructure[tpu]` instead. `[tool.uv].conflicts` between `cuda` and `tpu` is enforced only when running `uv` directly inside the `Xtructure` project (not by `pip` or external consumer projects installing `xtructure` as a dependency), so never combine `[cuda,tpu]` in any installer.
+
+To create an isolated offline TPU environment from a parent checkout directory containing `Xtructure/`, install the `[tpu]` extra directly (passing `--no-config` prevents an outer umbrella `pyproject.toml` from injecting workspace CUDA overrides):
 
 ```bash
 uv venv --python 3.12 runs/xtructure-135/tpu-env
-uv pip install --python runs/xtructure-135/tpu-env/bin/python 'jax[tpu]==0.12.1' jaxlib==0.12.1 libtpu==0.0.53.2 chex==0.1.92 jaxtyping==0.3.11 numpy==2.5.5 rich==15.0.0 matplotlib==3.11.2 tyro==1.0.17 absl-py typing-extensions
-uv --no-config pip install --python runs/xtructure-135/tpu-env/bin/python --no-deps -e ./Xtructure
+uv --no-config pip install --python runs/xtructure-135/tpu-env/bin/python -e './Xtructure[tpu]'
 uv pip list --editable --python runs/xtructure-135/tpu-env/bin/python
+uv pip list --python runs/xtructure-135/tpu-env/bin/python
 ```
 
-Check that the last command lists this checkout. The `--no-config` option
-prevents workspace dependency overrides from substituting a registry package.
-Use a separate development environment with JAX 0.12.1 and the same editable
-checkout for CPU execution. The CPU checks need no TPU plugin.
+Confirm that `uv pip list --editable` lists this checkout, and check the full `uv pip list` output (without `--editable`) to verify no `jax-cuda*` or `nvidia-*` wheels are installed.
+
+Inside a standalone `Xtructure/` checkout, plain `uv sync` defaults to Linux CUDA (`[tool.uv].default-groups = ["dev", "cuda"]`). Create a CUDA-free TPU environment by disabling the default `cuda` group (`uv sync --locked --no-default-groups --extra tpu`, or `uv sync --locked --no-group cuda --extra tpu` with dev tools). Because `uv sync` installs into `.venv` by default, either pass `.venv/bin/python` to the `aot` command below (or set `UV_PROJECT_ENVIRONMENT=runs/xtructure-135/tpu-env`) and run the `cpu` command in a separate CPU-only environment created without `[tpu]` (for example, `UV_PROJECT_ENVIRONMENT=runs/xtructure-135/cpu-env uv sync --locked --no-default-groups --group dev`).
 
 ## Run the local driver
 
 The verification driver and its output live outside the source distribution.
 The following commands assume a local `runs/xtructure-135/audit.py` implementing
-the recipes below. Run the second command in a fresh process so XLA sees
-the device count before JAX initializes.
+the recipes below, a TPU environment at `runs/xtructure-135/tpu-env` (or `.venv`
+when synced inside a standalone checkout), and a separate CPU development
+environment (for example `.venv` in an umbrella workspace or `runs/xtructure-135/cpu-env`
+synced with `--no-default-groups --group dev`). Run the second command in a fresh
+process so XLA sees the device count before JAX initializes.
 
 ```bash
 runs/xtructure-135/tpu-env/bin/python runs/xtructure-135/audit.py aot

@@ -24,11 +24,43 @@ full rationale, breakdown of supporting utilities, and a worked example.
 
 ## Installation
 
+`xtructure` ships a single package, runtime path, and public API across GPU, TPU, and CPU. Accelerator backend plugins are separated into `cuda` and `tpu` optional extras (while benchmark visualization dependencies `matplotlib` and `tyro` are included by default), so installing only `xtructure[tpu]` or plain `xtructure` never pulls `jax-cuda*` or `nvidia-*` wheels:
+
+- **Linux GPU (CUDA):**
+
 ```bash
-uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main" # recommended
+uv add "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"
+# or with pip
+pip install "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"
 ```
 
-Linux installations include `jax[cuda]` and benchmark visualization dependencies by default (`jax[tpu]` remains available via `xtructure[tpu]`). For local development, run `uv sync --group dev`, then use `uv run pytest` for tests and `uv run ty check` for the library and benchmarks. For PRs targeting `main`, run `uv run python .github/scripts/check_types.py --base origin/main` to check for new errors.
+- **Cloud TPU VM (fresh environment):**
+
+```bash
+uv add "xtructure[tpu] @ git+https://github.com/tinker495/Xtructure.git@main"
+# or with pip
+pip install "xtructure[tpu] @ git+https://github.com/tinker495/Xtructure.git@main"
+```
+
+- **Pre-installed TPU JAX environments (Kaggle `v5e-8`, Colab `v5e-1` / `v6e-1`, pre-provisioned Cloud TPU VM):**
+
+```bash
+pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
+```
+
+Plain `xtructure` reuses the pre-installed `jax>=0.11.2` and `libtpu` runtime without pulling `jax-cuda*` or `nvidia-*` wheels (if the pre-installed JAX version is older than `0.11.2`, install `xtructure[tpu]` instead).
+
+- **CPU / macOS / Windows:**
+
+```bash
+uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
+# or with pip
+pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
+```
+
+> **Note:** `[tool.uv].conflicts` is enforced only when working directly inside the `Xtructure` project with `uv`. Neither `pip` nor external consumer projects installing `xtructure` as a dependency enforce a dependency's `[tool.uv].conflicts`, so never request `cuda` and `tpu` together (for example `xtructure[cuda,tpu]`) in any package manager.
+
+- **Local development (defaults to Linux CUDA):** run `uv sync` inside the repository to install `dev` and Linux `jax[cuda]` by default via `[tool.uv].default-groups = ["dev", "cuda"]` (`uv sync --no-default-groups --group dev` for a CPU-only CI/dev environment, or `uv sync --no-group cuda --extra tpu` for a CUDA-free TPU environment with dev tools). Then use `uv run --no-sync pytest` for tests and `uv run --no-sync ty check` for the library and benchmarks (pass `--no-sync` so `uv run` preserves a CPU-only or TPU-only environment instead of re-syncing `default-groups`). For PRs targeting `main`, run `uv run --no-sync python .github/scripts/check_types.py --base origin/main` to check for new errors.
 
 ## Documentation
 

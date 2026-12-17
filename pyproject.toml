@@ -22,7 +22,6 @@ dependencies = [
     "absl-py",
     "chex>=0.1.0",
     "jax>=0.11.2",
-    "jax[cuda]>=0.11.2; sys_platform == 'linux'",
     "jaxtyping>=0.2.36",
     "matplotlib",
     "numpy>=2.2.0",
@@ -35,6 +34,7 @@ dependencies = [
 Homepage = "https://github.com/tinker495/Xtructure"
 
 [project.optional-dependencies]
+cuda = ["jax[cuda]>=0.11.2"]
 docs = [
     "myst-parser>=2.0.0",
     "sphinx>=7.0.0",
@@ -43,6 +43,7 @@ docs = [
 tpu = ["jax[tpu]>=0.11.2"]
 
 [dependency-groups]
+cuda = ["jax[cuda]>=0.11.2; sys_platform == 'linux'"]
 dev = [
     "xtructure[docs]",
     "pre-commit",
@@ -75,3 +76,16 @@ per-file-ignores = { "__init__.py" = ["F401"] }
 
 [tool.ruff.lint.isort]
 known-first-party = ["xtructure", "xtructure_benchmarks"]
+
+[tool.uv]
+default-groups = ["dev", "cuda"]
+conflicts = [
+    [
+        { extra = "cuda" },
+        { extra = "tpu" },
+    ],
+    [
+        { group = "cuda" },
+        { extra = "tpu" },
+    ],
+]

@@ -23,7 +23,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.12'
-      - run: uv sync --locked --group dev
+      - run: uv sync --locked --no-default-groups --group dev
       - run: uv run --no-sync pre-commit run --all-files
       - run: uv run --no-sync python .github/scripts/check_seam_leaks.py
       - run: uv run --no-sync python .github/scripts/check_runtime_contracts.py
@@ -40,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.12'
-      - run: uv sync --locked --group dev
+      - run: uv sync --locked --no-default-groups --group dev
       - run: uv run --no-sync python .github/scripts/check_types.py --base "$BASE_REF"
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
@@ -58,5 +58,5 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.12'
-      - run: uv sync --locked --group dev
+      - run: uv sync --locked --no-default-groups --group dev
       - run: uv run --no-sync pytest tests -ra
