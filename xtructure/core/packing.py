@@ -4,7 +4,7 @@ Linear containers (Queue, Stack) pay one GPU kernel per pytree leaf for
 every functional update; on submission-latency-bound hosts (e.g. WSL2) that
 per-leaf kernel count — not kernel time — dominates op wall time. Packing a
 value batch into one ``uint8[batch, row_bytes]`` buffer collapses the
-update to a single dynamic slice write regardless of leaf count.
+update to a single leaf write regardless of leaf count.
 
 Round-tripping is bit-exact: every leaf is bitcast (never converted) to
 bytes, except bool leaves which are widened to uint8 (0/1) and narrowed
@@ -13,14 +13,18 @@ back, which is also exact.
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .dtype_facts import SIZE_DTYPE
+from .layout import get_type_layout
 from .protocol import Xtructurable
+
+_MAX_INDEX = int(np.iinfo(np.int32).max)
 
 
 class _LeafSpec(NamedTuple):
@@ -37,9 +41,9 @@ class RowSpec(NamedTuple):
 
 
 @lru_cache(maxsize=None)
-def row_spec(value_class: Any) -> RowSpec:
-    """Static per-leaf byte layout for one batch row of ``value_class``."""
-    template = value_class.default((1,))
+def _row_spec_cached(value_class: Any, x64_enabled: bool) -> RowSpec:
+    del x64_enabled
+    template = jax.eval_shape(lambda: value_class.default((1,)))
     flat, treedef = jax.tree_util.tree_flatten(template)
     leaves = []
     offset = 0
@@ -52,30 +56,252 @@ def row_spec(value_class: Any) -> RowSpec:
     return RowSpec(row_bytes=offset, leaves=tuple(leaves), treedef=treedef)
 
 
-def pack_rows(value_class: Any, items: Xtructurable) -> jnp.ndarray:
-    """Pack a batched Xtructurable into ``uint8[batch, row_bytes]``."""
-    flat = jax.tree_util.tree_leaves(items)
-    batch = flat[0].shape[0]
+def row_spec(value_class: Any) -> RowSpec:
+    """Static per-leaf byte layout for one batch row of ``value_class``."""
+    return _row_spec_cached(value_class, bool(jax.config.jax_enable_x64))
+
+
+@lru_cache(maxsize=None)
+def _static_default_row_cached(value_class: Any, x64_enabled: bool) -> np.uint8 | np.ndarray | None:
+    del x64_enabled
+    chunks: list[np.ndarray] = []
+
+    def _collect(cls: Any, prefix_shape: tuple[int, ...]) -> bool:
+        if cls.default.__func__ is not Xtructurable.default.__func__:
+            return False
+        for plan in get_type_layout(cls).adapter_field_plans:
+            shape = prefix_shape + plan.storage_intrinsic_shape
+            if plan.field_kind == "primitive":
+                if plan.fill_value_factory is not None:
+                    return False
+                dtype = np.dtype(jax.dtypes.canonicalize_dtype(plan.declared_dtype))
+                arr = np.full(shape, plan.fill_value, dtype=dtype)
+                if arr.dtype == np.bool_:
+                    arr = arr.astype(np.uint8)
+                chunks.append(np.ascontiguousarray(arr).view(np.uint8).reshape(1, -1))
+            elif plan.field_kind == "nested":
+                if plan.nested_type is None or not _collect(plan.nested_type, shape):
+                    return False
+            else:
+                return False
+        return True
+
+    if not _collect(value_class, (1,)):
+        return None
+    if not chunks:
+        return np.uint8(0)
+    row = np.concatenate(chunks, axis=1)
+    if row.size == 0:
+        return np.uint8(0)
+    # Uniform default bytes (most commonly all zeros) collapse to a scalar literal
+    # so XLA fuses read masking without materializing a constant row buffer.
+    if bool(np.all(row == row.flat[0])):
+        return np.uint8(row.flat[0])
+    return row
+
+
+def _default_row_value(value_class: type[Xtructurable]) -> np.uint8 | np.ndarray | jax.Array:
+    cached = _static_default_row_cached(value_class, bool(jax.config.jax_enable_x64))
+    if cached is not None:
+        return cached
+    return pack_rows(value_class, value_class.default((1,)))
+
+
+def _check_items(value_class: type[Xtructurable], items: Xtructurable) -> None:
+    if type(items) is not value_class:
+        raise TypeError(f"Expected items of type {value_class.__name__}")
+    if items.ndim > 1:
+        raise ValueError("Expected a single item or a one-dimensional batch")
+
+
+def pack_rows(value_class: type[Xtructurable], items: Xtructurable) -> jax.Array:
+    """Pack a single item or a batch into ``uint8[batch, row_bytes]``."""
+    batch = len(items)
     rows = []
-    for leaf in flat:
+    for leaf, spec in zip(jax.tree.leaves(items), row_spec(value_class).leaves, strict=True):
         if leaf.dtype == jnp.bool_:
             leaf = leaf.astype(jnp.uint8)
-        rows.append(jax.lax.bitcast_convert_type(leaf, jnp.uint8).reshape(batch, -1))
+        rows.append(jax.lax.bitcast_convert_type(leaf, jnp.uint8).reshape(batch, spec.nbytes))
+    if not rows:
+        return jnp.empty((batch, 0), dtype=jnp.uint8)
     return jnp.concatenate(rows, axis=1)
 
 
+def _normalize_valid(
+    items: Xtructurable, batch: int, valid: int | jax.Array | None
+) -> jax.Array | None:
+    if valid is None:
+        return None
+    # Host counts may exceed the JAX default integer range before tracing.
+    if isinstance(valid, np.ndarray) and valid.ndim == 0:
+        valid = valid.item()
+    if isinstance(valid, (int, np.integer)) and not isinstance(valid, bool):
+        valid = min(max(int(valid), 0), batch)
+    selector = jnp.asarray(valid)
+    if selector.dtype == jnp.bool_:
+        if items.ndim == 0 and selector.ndim == 0:
+            selector = selector[None]
+        if selector.shape != (batch,):
+            raise ValueError(f"Expected a boolean mask of shape ({batch},)")
+    elif not jnp.issubdtype(selector.dtype, jnp.integer):
+        raise TypeError("Expected None, a boolean mask, or a scalar integer count")
+    elif selector.ndim:
+        raise ValueError("Expected a scalar integer count")
+    return selector
+
+
 def write_items(
-    value_class: type[Xtructurable], store: jax.Array, start: jax.Array, items: Xtructurable
+    value_class: type[Xtructurable],
+    capacity: int,
+    store: jax.Array,
+    start: jax.Array,
+    items: Xtructurable,
+    valid: int | jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Write one item or a 1D batch in one slice and advance the logical cursor."""
-    batch_shape = items.shape
-    if batch_shape == ():
-        items = jax.tree.map(lambda x: x[None], items)
+    """Append all rows, a boolean mask, or a prefix count without exceeding capacity."""
+    _check_items(value_class, items)
+    batch = len(items)
+    if not 0 <= capacity <= _MAX_INDEX or batch > _MAX_INDEX:
+        raise ValueError("Batch and capacity must fit in int32")
+    selector = _normalize_valid(items, batch, valid)
+    if batch == 0 or capacity == 0:
+        return store, jnp.minimum(start, SIZE_DTYPE(capacity))
+    return _write_items_jit(capacity, store, start, items, selector)
+
+
+@partial(jax.jit, static_argnums=(0,))
+def _write_items_jit(
+    capacity: int,
+    store: jax.Array,
+    start: jax.Array,
+    items: Xtructurable,
+    valid: jax.Array | None,
+) -> tuple[jax.Array, jax.Array]:
+    rows = pack_rows(type(items), items)
+    base = jnp.minimum(start, SIZE_DTYPE(capacity)).astype(jnp.int32)
+    free = capacity - base
+    if valid is None:
+        if rows.shape[0] > capacity:
+            rows = rows[:capacity]
+        count = rows.shape[0]
+        written = jnp.minimum(jnp.int32(count), free)
+        rank = jnp.arange(count, dtype=jnp.int32)
+        unique = capacity <= _MAX_INDEX - count
+        oob = capacity + rank if unique else capacity
+        target = jnp.where(rank < written, base + rank, oob)
+        is_sorted = unique
+    elif valid.ndim:
+        count = rows.shape[0]
+        prefix = jnp.cumsum(valid, dtype=jnp.int32)
+        written = jnp.minimum(prefix[-1], free)
+        rank = jnp.arange(count, dtype=jnp.int32)
+        unique = capacity <= _MAX_INDEX - count
+        oob = capacity + rank if unique else capacity
+        target = jnp.where(valid & (prefix <= written), base + (prefix - 1), oob)
+        is_sorted = False
     else:
-        assert len(batch_shape) == 1, "Batch size must be 1"
-    rows = pack_rows(value_class, items)
-    updated = jax.lax.dynamic_update_slice(store, rows, (start.astype(jnp.int32), jnp.int32(0)))
-    return updated, start + rows.shape[0]
+        if rows.shape[0] > capacity:
+            rows = rows[:capacity]
+        count = rows.shape[0]
+        limit = min(count, int(jnp.iinfo(valid.dtype).max))
+        clipped = jnp.clip(valid, valid.dtype.type(0), valid.dtype.type(limit))
+        written = jnp.minimum(clipped.astype(jnp.int32), free)
+        rank = jnp.arange(count, dtype=jnp.int32)
+        unique = capacity <= _MAX_INDEX - count
+        oob = capacity + rank if unique else capacity
+        target = jnp.where(rank < written, base + rank, oob)
+        is_sorted = unique
+
+    # A dynamic_update_slice would clamp an overflowing start backwards and overwrite
+    # live rows; unique drop-scatter preserves earlier slots at near-slice cost.
+    updated = store.at[target].set(
+        rows, mode="drop", unique_indices=unique, indices_are_sorted=is_sorted
+    )
+    return updated, (base + written).astype(SIZE_DTYPE)
+
+
+def read_items(
+    value_class: type[Xtructurable],
+    capacity: int,
+    store: jax.Array,
+    start: jax.Array,
+    valid_count: jax.Array,
+    num_items: int,
+    *,
+    may_exceed_end: bool = False,
+) -> Xtructurable:
+    """Read a prefix-aligned bounded window, masking out-of-range tail rows to defaults."""
+    if num_items < 0:
+        raise ValueError("num_items must be non-negative")
+    width = row_spec(value_class).row_bytes
+    if num_items == 0:
+        return unpack_rows(value_class, jnp.empty((0, width), dtype=jnp.uint8))
+    default_val = _default_row_value(value_class)
+    if capacity == 0:
+        return unpack_items(value_class, jnp.broadcast_to(default_val, (num_items, width)))
+
+    read_n = min(num_items, capacity)
+    if may_exceed_end:
+        first = jnp.minimum(start, capacity - read_n)
+        window = jax.lax.dynamic_slice(store, (first, jnp.int32(0)), (read_n, width))
+        if read_n > 1:
+            shift = start - first
+            idx = jnp.arange(read_n, dtype=jnp.int32)
+            rows = window[jnp.minimum(idx + shift, read_n - 1)]
+        else:
+            rows = window
+    else:
+        rows = jax.lax.dynamic_slice(store, (start, jnp.int32(0)), (read_n, width))
+
+    mask = (jnp.arange(read_n, dtype=jnp.int32) < valid_count)[:, None]
+    rows = jnp.where(mask, rows, default_val)
+    if num_items > read_n:
+        pad = jnp.broadcast_to(default_val, (num_items - read_n, width))
+        rows = jnp.concatenate((rows, pad), axis=0)
+    return unpack_items(value_class, rows)
+
+
+def normalize_scalar_index(idx: int | jax.Array, capacity: int) -> jax.Array:
+    """Validate a scalar logical index and keep host integers within int32 range."""
+    if isinstance(idx, np.ndarray) and idx.ndim == 0:
+        idx = idx.item()
+    if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+        raw = int(idx)
+        if raw >= capacity:
+            return jnp.int32(capacity)
+        if raw < -capacity:
+            return jnp.int32(-capacity - 1)
+        return jnp.int32(raw)
+    arr = jnp.asarray(idx)
+    if not jnp.issubdtype(arr.dtype, jnp.integer):
+        raise TypeError("Expected an integer index")
+    if arr.ndim != 0:
+        raise ValueError("Expected a scalar integer index")
+    return arr
+
+
+def read_item_at(
+    value_class: type[Xtructurable],
+    capacity: int,
+    store: jax.Array,
+    base: jax.Array,
+    live_size: jax.Array,
+    idx: jax.Array,
+) -> Xtructurable:
+    """Read one logical index in ``[0, live_size)`` (with negative wrap), else default."""
+    if jnp.issubdtype(idx.dtype, jnp.unsignedinteger):
+        in_bounds = idx < live_size.astype(idx.dtype)
+        logical = jnp.where(in_bounds, idx.astype(jnp.int32), jnp.int32(0))
+    else:
+        wide = idx.astype(jnp.promote_types(idx.dtype, jnp.int32))
+        live_wide = live_size.astype(wide.dtype)
+        resolved = jnp.where(wide < 0, wide + live_wide, wide)
+        in_bounds = (resolved >= 0) & (resolved < live_wide)
+        logical = jnp.where(in_bounds, resolved.astype(jnp.int32), jnp.int32(0))
+    slot = jnp.where(in_bounds, base + logical, jnp.int32(0))
+    return read_items(
+        value_class, capacity, store, slot, in_bounds.astype(jnp.int32), 1, may_exceed_end=False
+    )
 
 
 def packed_default_store(value_class: Any, max_size: int) -> jnp.ndarray:
@@ -86,6 +312,8 @@ def packed_default_store(value_class: Any, max_size: int) -> jnp.ndarray:
     unpacked store, its bitcast copies, and the concat output at once,
     which OOMs multi-GiB stores (observed on IDA* trail-bearing stacks).
     """
+    if not 0 <= max_size <= _MAX_INDEX:
+        raise ValueError("Capacity must fit in non-negative int32")
     row = pack_rows(value_class, value_class.default((1,)))
     return jnp.tile(row, (max_size, 1))
 
@@ -103,7 +331,7 @@ def unpack_rows(value_class: Any, packed: jnp.ndarray) -> Xtructurable:
         else:
             itemsize = int(np.dtype(leaf.dtype).itemsize)
             arr = jax.lax.bitcast_convert_type(
-                chunk.reshape(batch, -1, itemsize), leaf.dtype
+                chunk.reshape(batch, leaf.nbytes // itemsize, itemsize), leaf.dtype
             ).reshape((batch,) + leaf.inner_shape)
         out.append(arr)
     return jax.tree_util.tree_unflatten(spec.treedef, out)

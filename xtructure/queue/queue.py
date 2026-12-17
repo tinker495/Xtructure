@@ -1,3 +1,4 @@
+from dataclasses import replace
 from functools import partial
 
 import jax
@@ -5,14 +6,18 @@ import jax.numpy as jnp
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.packing import packed_default_store, unpack_items, write_items
+from ..core.packing import (
+    normalize_scalar_index,
+    packed_default_store,
+    read_item_at,
+    read_items,
+    write_items,
+)
 from ..core.protocol import Xtructurable
 
 
 @partial(jax.jit, static_argnums=(0, 1))
 def _queue_build_jit(max_size: int, value_class: type[Xtructurable]):
-    # Packed default rows, not zeros: reads of never-written slots must keep
-    # returning value_class defaults (legacy val_store semantics).
     val_store = packed_default_store(value_class, max_size)
     head = SIZE_DTYPE(0)
     tail = SIZE_DTYPE(0)
@@ -21,54 +26,81 @@ def _queue_build_jit(max_size: int, value_class: type[Xtructurable]):
     )
 
 
-@jax.jit
-def _queue_enqueue_jit(queue, items: Xtructurable):
-    val_store, tail = write_items(queue.value_class, queue.val_store, queue.tail, items)
-    return queue.replace(val_store=val_store, tail=tail)
-
-
-def _read_items(queue, start: jax.Array, num_items: int) -> Xtructurable:
-    rows = jax.lax.dynamic_slice(
-        queue.val_store,
-        (start.astype(jnp.int32), jnp.int32(0)),
-        (num_items, queue.val_store.shape[1]),
-    )
-    return unpack_items(queue.value_class, rows)
+def _clamped_bounds(queue) -> tuple[jax.Array, jax.Array]:
+    tail = jnp.minimum(queue.tail, SIZE_DTYPE(queue.max_size))
+    head = jnp.minimum(queue.head, tail)
+    return head, tail
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _queue_dequeue_jit(queue, num_items: int = 1):
-    items = _read_items(queue, queue.head, num_items)
-    return queue.replace(head=queue.head + num_items), items
+    if num_items < 0:
+        raise ValueError("num_items must be non-negative")
+    head, tail = _clamped_bounds(queue)
+    valid_count = jnp.minimum(tail - head, SIZE_DTYPE(min(num_items, queue.max_size))).astype(
+        jnp.int32
+    )
+    items = read_items(
+        queue.value_class,
+        queue.max_size,
+        queue.val_store,
+        head.astype(jnp.int32),
+        valid_count,
+        num_items,
+        may_exceed_end=True,
+    )
+    return replace(queue, head=head + valid_count.astype(SIZE_DTYPE)), items
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _queue_peek_jit(queue, num_items: int = 1):
-    return _read_items(queue, queue.head, num_items)
+    if num_items < 0:
+        raise ValueError("num_items must be non-negative")
+    head, tail = _clamped_bounds(queue)
+    valid_count = jnp.minimum(tail - head, SIZE_DTYPE(min(num_items, queue.max_size))).astype(
+        jnp.int32
+    )
+    return read_items(
+        queue.value_class,
+        queue.max_size,
+        queue.val_store,
+        head.astype(jnp.int32),
+        valid_count,
+        num_items,
+        may_exceed_end=True,
+    )
 
 
 @jax.jit
 def _queue_clear_jit(queue):
-    return queue.replace(head=SIZE_DTYPE(0), tail=SIZE_DTYPE(0))
+    return replace(queue, head=SIZE_DTYPE(0), tail=SIZE_DTYPE(0))
 
 
 @jax.jit
-def _queue_getitem_jit(queue, idx: int | jax.Array) -> Xtructurable:
-    return _read_items(queue, queue.head + idx, 1)
+def _queue_getitem_jit(queue, idx: jax.Array) -> Xtructurable:
+    head, tail = _clamped_bounds(queue)
+    return read_item_at(
+        queue.value_class,
+        queue.max_size,
+        queue.val_store,
+        head.astype(jnp.int32),
+        (tail - head).astype(jnp.int32),
+        idx,
+    )
 
 
 @base_dataclass(static_fields=("max_size", "value_class"))
 class Queue:
     """
-    A JAX-compatible batched Queue data structure.
+    A JAX-compatible bounded batched Queue data structure.
     Optimized for parallel operations on GPU using JAX.
 
     Attributes:
-        max_size: Maximum number of elements the queue can hold.
+        max_size: Maximum number of elements the queue can hold before ``clear()``.
         value_class: The Xtructurable class stored in the queue.
         val_store: Packed byte storage, ``uint8[max_size, row_bytes]``.
-        head: Index of the first item in the queue.
-        tail: Index of the next available slot.
+        head: Index of the first live item in the queue (``0 <= head <= tail <= max_size``).
+        tail: Index of the next available slot (``0 <= head <= tail <= max_size``).
     """
 
     max_size: int
@@ -79,7 +111,8 @@ class Queue:
 
     @property
     def size(self):
-        return self.tail - self.head
+        head, tail = _clamped_bounds(self)
+        return tail - head
 
     @staticmethod
     def build(max_size: int, value_class: type[Xtructurable]) -> "Queue":
@@ -88,32 +121,42 @@ class Queue:
         """
         return _queue_build_jit(max_size, value_class)
 
-    def enqueue(self, items: Xtructurable) -> "Queue":
+    def enqueue(self, items: Xtructurable, valid: int | jax.Array | None = None) -> "Queue":
+        """Append all items, a boolean mask, or an integer prefix up to remaining capacity.
+
+        Items that exceed ``max_size - tail`` are dropped without overwriting live rows.
+        Dequeued slots are unavailable until ``clear()``.
         """
-        Enqueues a number of items into the queue.
-        """
-        return _queue_enqueue_jit(self, items)
+        store, tail = write_items(
+            self.value_class, self.max_size, self.val_store, self.tail, items, valid
+        )
+        return replace(self, val_store=store, tail=tail)
 
     def dequeue(self, num_items: int = 1) -> tuple["Queue", Xtructurable]:
-        """
-        Dequeues a number of items from the queue.
+        """Remove and return up to ``num_items`` front items.
+
+        Valid items are prefix-aligned; out-of-range tail slots contain
+        ``value_class.default()``. ``head`` never advances past ``tail``.
         """
         return _queue_dequeue_jit(self, num_items)
 
     def peek(self, num_items: int = 1) -> Xtructurable:
-        """
-        Peeks at the front items of the queue without removing them.
+        """View up to ``num_items`` front items without modifying the queue.
+
+        Valid items are prefix-aligned; out-of-range tail slots contain
+        ``value_class.default()``.
         """
         return _queue_peek_jit(self, num_items)
 
     def clear(self) -> "Queue":
         """
-        Clears the queue.
+        Clears the queue by resetting ``head`` and ``tail`` to 0.
         """
         return _queue_clear_jit(self)
 
     def __getitem__(self, idx: int | jax.Array) -> Xtructurable:
+        """Return the logical item at ``idx`` (0-based from ``head``; negative wraps by ``size``).
+
+        Out-of-range indices return ``value_class.default()``.
         """
-        Returns the item at the logical queue index (0-based, relative to head).
-        """
-        return _queue_getitem_jit(self, idx)
+        return _queue_getitem_jit(self, normalize_scalar_index(idx, self.max_size))
