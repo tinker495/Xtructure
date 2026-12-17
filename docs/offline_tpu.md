@@ -16,7 +16,7 @@ about timing, peak memory or correctness on physical TPU hardware.
 | Pre-installed TPU JAX (Kaggle `v5e-8`, Colab `v5e-1` / `v6e-1`) | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
 | CPU / macOS / Windows | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
 
-For pre-installed TPU notebooks whose runtime already ships `jax>=0.11.2` and `libtpu`, plain `xtructure` reuses the existing TPU JAX runtime directly; if the pre-installed JAX release is older than `0.11.2`, install `xtructure[tpu]` instead. Mutual exclusivity between `cuda` and `tpu` (`[tool.uv].conflicts`) is enforced by `uv` only; `pip` does not read `[tool.uv]`, so avoid passing `[cuda,tpu]` together to `pip`.
+For pre-installed TPU notebooks whose runtime already ships `jax>=0.11.2` and `libtpu`, plain `xtructure` reuses the existing TPU JAX runtime directly; if the pre-installed JAX release is older than `0.11.2`, install `xtructure[tpu]` instead. `[tool.uv].conflicts` between `cuda` and `tpu` is enforced only when running `uv` directly inside the `Xtructure` project (not by `pip` or external consumer projects installing `xtructure` as a dependency), so never combine `[cuda,tpu]` in any installer.
 
 To create an isolated offline TPU environment from a parent checkout directory containing `Xtructure/`, install the `[tpu]` extra directly (passing `--no-config` prevents an outer umbrella `pyproject.toml` from injecting workspace CUDA overrides):
 

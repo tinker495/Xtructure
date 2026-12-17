@@ -58,9 +58,9 @@ uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
 pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
 ```
 
-> **Note:** Mutual exclusivity between `cuda` and `tpu` (`[tool.uv].conflicts`) is enforced by `uv` only. `pip` does not read `[tool.uv]`, so specifying both extras together (for example `pip install "xtructure[cuda,tpu]"`) can install both CUDA and TPU plugins.
+> **Note:** `[tool.uv].conflicts` is enforced only when working directly inside the `Xtructure` project with `uv`. Neither `pip` nor external consumer projects installing `xtructure` as a dependency enforce a dependency's `[tool.uv].conflicts`, so never request `cuda` and `tpu` together (for example `xtructure[cuda,tpu]`) in any package manager.
 
-- **Local development (defaults to Linux CUDA):** run `uv sync` inside the repository to install `dev` and Linux `jax[cuda]` by default via `[tool.uv].default-groups = ["dev", "cuda"]` (`uv sync --no-default-groups --group dev` for a CPU-only CI/dev environment, or `uv sync --no-group cuda --extra tpu` for a CUDA-free TPU environment with dev tools). Then use `uv run pytest` for tests and `uv run ty check` for the library and benchmarks. For PRs targeting `main`, run `uv run python .github/scripts/check_types.py --base origin/main` to check for new errors.
+- **Local development (defaults to Linux CUDA):** run `uv sync` inside the repository to install `dev` and Linux `jax[cuda]` by default via `[tool.uv].default-groups = ["dev", "cuda"]` (`uv sync --no-default-groups --group dev` for a CPU-only CI/dev environment, or `uv sync --no-group cuda --extra tpu` for a CUDA-free TPU environment with dev tools). Then use `uv run --no-sync pytest` for tests and `uv run --no-sync ty check` for the library and benchmarks (pass `--no-sync` so `uv run` preserves a CPU-only or TPU-only environment instead of re-syncing `default-groups`). For PRs targeting `main`, run `uv run --no-sync python .github/scripts/check_types.py --base origin/main` to check for new errors.
 
 ## Documentation
 
