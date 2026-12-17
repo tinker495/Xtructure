@@ -59,7 +59,7 @@ def _allocate_initial_bucket_slots(
     rank_in_bucket = sorted_positions - group_start_positions
 
     safe_buckets = jnp.where(valid_sorted, sorted_buckets, jnp.uint32(table._capacity))
-    first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
+    first_free = table.bucket_fill_levels[safe_buckets]
     ranked_slots = first_free + rank_in_bucket
     fits_sorted = jnp.logical_or(~valid_sorted, ranked_slots < table.bucket_size)
     all_fit = jnp.all(fits_sorted)
@@ -93,7 +93,7 @@ def _allocate_bucket_slots(
     probe_steps = jnp.asarray(probe_steps, dtype=SIZE_DTYPE)
 
     pending = jnp.asarray(updatable, dtype=jnp.bool_)
-    first_free = table.bucket_fill_levels[index.index].astype(SIZE_DTYPE)
+    first_free = table.bucket_fill_levels[index.index]
     rank_in_bucket = initial_slots - first_free
     accepted = jnp.logical_and(
         pending,
@@ -140,7 +140,7 @@ def _allocate_bucket_slots(
         pending_rank = pending_prefix - group_base - SIZE_DTYPE(1)
 
         safe_buckets = jnp.where(valid_sorted, sorted_buckets, capacity)
-        first_free = table.bucket_fill_levels[safe_buckets].astype(SIZE_DTYPE)
+        first_free = table.bucket_fill_levels[safe_buckets]
         rank_offset = assigned_per_group[group_id] + pending_rank
         proposed_slots = first_free + rank_offset
         sorted_probe_count = probe_count[perm]
@@ -155,7 +155,7 @@ def _allocate_bucket_slots(
         slots = jnp.where(accepted, proposed, slots)
         assigned = assigned | accepted
 
-        current_fill = table.bucket_fill_levels[buckets].astype(SIZE_DTYPE)
+        current_fill = table.bucket_fill_levels[buckets]
         steps_to_next = jnp.maximum(SIZE_DTYPE(1), bucket_size - current_fill)
         overflow = (
             pending
@@ -186,14 +186,14 @@ def _hashtable_insert_jit(table: Any, input: Xtructurable) -> tuple[Any, jax.Arr
             fingerprints=table.fingerprints.at[idx.index * table.bucket_size + idx.slot_index].set(
                 fingerprint
             ),
-            bucket_fill_levels=table.bucket_fill_levels.at[idx.index].add(1),
+            bucket_fill_levels=table.bucket_fill_levels.at[idx.index].add(SIZE_DTYPE(1)),
             size=table.size + 1,
         )
         return table
 
     idx, found, fingerprint = _hashtable_lookup_bucket_jit(table, input)
 
-    is_empty = idx.slot_index >= table.bucket_fill_levels[idx.index]
+    is_empty = idx.slot_index.astype(SIZE_DTYPE) >= table.bucket_fill_levels[idx.index]
     can_insert = jnp.logical_and(~found, is_empty)
 
     def _no_insert():
@@ -242,7 +242,9 @@ def _hashtable_parallel_insert_internal(
         fingerprints.astype(jnp.uint32),
         unique_indices=True,
     )
-    new_bucket_fill_levels = table.bucket_fill_levels.at[index.index].add(successful)
+    new_bucket_fill_levels = table.bucket_fill_levels.at[index.index].add(
+        successful.astype(SIZE_DTYPE)
+    )
     new_size = table.size + jnp.sum(successful, dtype=SIZE_DTYPE)
 
     table = table.replace(

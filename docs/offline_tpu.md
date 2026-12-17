@@ -61,7 +61,7 @@ console results and compiler artifacts together in a local run directory.
 
 Use an `Xtructurable` value class `V` with one scalar `uint32` field named
 `key`. The batch `x` contains 128 values and the BGPQ key array `k` has
-shape `(128,)` and dtype `float16`.
+shape `(128,)` and dtype `float32`.
 
 | Case | Abstract state or batch | Output |
 | --- | --- | --- |
