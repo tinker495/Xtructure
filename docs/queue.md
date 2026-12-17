@@ -1,6 +1,6 @@
 # `Queue` Usage
 
-A JAX-compatible batched Queue data structure, designed for FIFO (First-In, First-Out) operations. It is optimized for parallel execution on hardware like GPUs.
+A JAX-compatible bounded batched Queue data structure, designed for FIFO (First-In, First-Out) operations. It is optimized for parallel execution on hardware like GPUs.
 
 Define data classes by inheriting from `Xtructurable`.
 
@@ -60,28 +60,31 @@ print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
 ## Key `Queue` Details
 
 *   **FIFO Principle**: The first element added to the queue will be the first one to be removed.
+*   **Bounded Invariant**: All operations maintain `0 <= head <= tail <= max_size`. Dequeued slots are unavailable until `clear()`. Writes beyond `max_size - tail` are dropped without overwriting live rows; reads beyond `size` return prefix-aligned live items with `value_class.default()` in out-of-range tail slots.
 *   **API Style**: The methods (`enqueue`, `dequeue`, `clear`) modify the queue's state and return the modified instance, allowing for a chained, functional-style usage pattern.
-*   **Static config fields**: `Queue` is a `@base_dataclass` with `static_fields=("max_size",)`, so `max_size` is treated as static metadata under JIT. Keep it as a Python `int` (hashable).
+*   **Static config fields**: `Queue` is a `@base_dataclass` with `static_fields=("max_size", "value_class")`, so `max_size` is treated as static metadata under JIT. Keep it as a Python `int` (hashable).
 
 *   **`Queue.build(max_size, value_class)`**:
-    *   `max_size` (int): The maximum number of elements the queue can hold.
+    *   `max_size` (int): The maximum number of elements the queue can hold before `clear()`.
     *   `value_class` (Xtructurable): The class of the data structure to be stored (e.g., `Point`).
 
-*   **`queue.enqueue(items)`**:
-    *   `items` (Xtructurable): An instance or a batch of instances to add to the end of the queue.
+*   **`queue.enqueue(items, valid=None)`**:
+    *   `items` (Xtructurable): A single item or one-dimensional batch to append.
+    *   `valid` (`None | bool[B] | int`): Optional selector. `None` appends all items; a boolean mask selects rows in input order; a scalar integer appends a prefix clipped to the batch length.
+    *   Drops rows that exceed `max_size - tail` and leaves live rows intact. Callers that need the written count can compute `(new_queue.tail - old_queue.tail).astype(jnp.int32)`.
     *   Returns the updated `Queue` instance.
 
 *   **`queue.dequeue(num_items=1)`**:
-    *   `num_items` (int): The number of items to remove from the front of the queue.
-    *   Returns a tuple containing:
-        1.  The updated `Queue` instance.
-        2.  The `Xtructurable` containing the dequeued items.
+    *   `num_items` (int): Maximum number of items to remove from the front of the queue.
+    *   Advances `head` by `min(size, num_items)` (never past `tail`). Live items are prefix-aligned and out-of-range tail slots contain `value_class.default()`.
+    *   Returns `(updated_queue, dequeued_items)`.
 
 *   **`queue.peek(num_items=1)`**:
-    *   `num_items` (int): The number of items to view from the front of the queue.
-    *   Returns the `Xtructurable` containing the front items without modifying the queue.
+    *   `num_items` (int): Maximum number of front items to view without modifying the queue.
+    *   Live items are prefix-aligned and out-of-range tail slots contain `value_class.default()`.
+
+*   **`queue[idx]`**:
+    *   Returns the logical item at `idx` (0-based from `head`; negative indices wrap relative to `size`). Out-of-range indices return `value_class.default()`.
 
 *   **`queue.clear()`**:
-    *   Resets the `head` and `tail` of the queue to 0, effectively emptying it.
-    *   Returns the updated `Queue` instance.
-```
+    *   Resets `head` and `tail` to 0 in `O(1)`. Returns the updated `Queue` instance.
