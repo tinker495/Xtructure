@@ -27,6 +27,17 @@ SANCTIONED_XTRUCTURE_SEAMS = frozenset(
 
 UNAPPROVED_XTRUCTURE_CHILDREN = frozenset({"core", "hashtable", "bgpq", "queue", "stack"})
 
+XTRUCTURE_INTERNAL_STORAGE_ATTRS: frozenset[str] = frozenset(
+    {
+        "key_buffer",
+        "val_buffer",
+        "key_store",
+        "val_store",
+        "bucket_fill_levels",
+        "fingerprints",
+    }
+)
+
 EXCLUDED_PARTS = {
     "__pycache__",
     ".pytest_cache",
@@ -127,6 +138,51 @@ def _private_modules(root: Path, package: str, node: ast.Import | ast.ImportFrom
     for alias in node.names:
         if _is_private_name(alias.name) and _is_submodule(root, f"{module}.{alias.name}"):
             yield f"{module}.{alias.name}"
+
+
+def _check_xtructure_internal_storage_access(
+    tree: ast.AST,
+    source: str,
+    rel_path: str,
+) -> list[SeamViolation]:
+    violations: list[SeamViolation] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in XTRUCTURE_INTERNAL_STORAGE_ATTRS:
+            raw = (ast.get_source_segment(source, node) or f".{node.attr}").strip()
+            violations.append(
+                SeamViolation(
+                    path=rel_path,
+                    lineno=node.lineno,
+                    kind="xtructure-internal-storage-access",
+                    raw_import=raw,
+                    reason=(
+                        f"Direct access to Xtructure internal storage attribute `{node.attr}`; "
+                        "use the container's public API instead."
+                    ),
+                )
+            )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "replace"
+        ):
+            for kw in node.keywords:
+                if kw.arg in XTRUCTURE_INTERNAL_STORAGE_ATTRS:
+                    raw = (ast.get_source_segment(source, kw) or f"{kw.arg}=...").strip()
+                    violations.append(
+                        SeamViolation(
+                            path=rel_path,
+                            lineno=kw.lineno,
+                            kind="xtructure-internal-storage-access",
+                            raw_import=raw,
+                            reason=(
+                                f"Direct `.replace({kw.arg}=...)` mutation of Xtructure internal "
+                                "storage; use the container's public API instead."
+                            ),
+                        )
+                    )
+    violations.sort(key=lambda v: (v.lineno, v.raw_import))
+    return violations
 
 
 def check_file_for_leaks(root: Path, path: Path, source_top: str) -> list[SeamViolation]:
@@ -263,6 +319,8 @@ def check_file_for_leaks(root: Path, path: Path, source_top: str) -> list[SeamVi
                         ),
                     )
                 )
+    if source_top != "xtructure":
+        violations.extend(_check_xtructure_internal_storage_access(tree, source, rel_path))
     return violations
 
 
