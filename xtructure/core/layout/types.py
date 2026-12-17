@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from xtructure.core.structuredtype import StructuredType
 
@@ -96,6 +96,7 @@ class LeafLayout:
     unpacked_dtype: Any | None
     unpacked_intrinsic_shape: tuple[int, ...] | None
     io_pack_bits: int | None
+    aggregate_storage: AggregateBitpackLayout | None = None
 
     @property
     def name(self) -> str:
@@ -149,6 +150,12 @@ class AggregateBitpackLayout:
 
     def view_fields_for(self, owner_type: type) -> tuple[AggregateViewFieldLayout, ...]:
         return _lookup_or_default(self.view_fields_by_owner, owner_type, ())
+
+
+class AggregateStorage:
+    """Mark generated storage classes and retain the source layout for file IO."""
+
+    _aggregate_layout: ClassVar[AggregateBitpackLayout]
 
 
 @dataclasses.dataclass(frozen=True)

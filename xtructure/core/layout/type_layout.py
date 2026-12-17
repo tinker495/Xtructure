@@ -27,6 +27,7 @@ from .bitpack import (
 from .types import (
     AdapterFieldPlan,
     AdapterRandomKind,
+    AggregateStorage,
     FieldLayout,
     LeafLayout,
     PackedFieldLayout,
@@ -96,6 +97,7 @@ def _storage_intrinsic_shape_for(
 
 
 def _build_leaves(
+    owner: type,
     fields: tuple[FieldLayout, ...],
     packed_field_layout_by_name: dict[str, PackedFieldLayout],
     *,
@@ -110,6 +112,7 @@ def _build_leaves(
             nested_layout = get_type_layout(field.nested_type)
             leaves.extend(
                 _build_leaves(
+                    field.nested_type,
                     nested_layout.fields,
                     {layout.name: layout for layout in nested_layout.packed_field_layouts},
                     prefix=path,
@@ -142,6 +145,9 @@ def _build_leaves(
                     else field.unpacked_intrinsic_shape
                 ),
                 io_pack_bits=None if field.packed_bits is not None else field.bits,
+                aggregate_storage=owner._aggregate_layout
+                if issubclass(owner, AggregateStorage)
+                else None,
             )
         )
     return tuple(leaves)
@@ -259,7 +265,7 @@ def get_type_layout(cls: type) -> TypeLayout:
     dtype_tuple_cls = namedtuple("dtype", field_names)
     default_shape = namedtuple("default_shape", field_names)(*intrinsic_shapes)
     default_dtype = namedtuple("default_dtype", field_names)(*[field.dtype for field in fields])
-    leaves = _build_leaves(fields, packed_field_layout_by_name_dict)
+    leaves = _build_leaves(cls, fields, packed_field_layout_by_name_dict)
     adapter_field_plans = tuple(
         _build_adapter_field_plan(field, packed_field_layout_by_name_dict) for field in fields
     )
