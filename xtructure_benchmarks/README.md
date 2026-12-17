@@ -17,7 +17,7 @@ Ensure you have the necessary libraries installed with uv:
 ```bash
 uv add "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"
 ```
-Benchmark dependencies (`tyro` and `matplotlib`) are included by default; select `xtructure[cuda]` for Linux CUDA, `xtructure[tpu]` for TPU, or plain `xtructure` on CPU / pre-installed JAX environments.
+Benchmark dependencies (`tyro` and `matplotlib`) are included by default, and local `uv sync` inside the repository installs Linux CUDA by default via `[tool.uv].default-groups`; select `xtructure[cuda]` for Linux CUDA package installs, `xtructure[tpu]` for TPU, or plain `xtructure` on CPU / pre-installed JAX environments.
 
 ## Usage
 

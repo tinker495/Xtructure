@@ -81,7 +81,7 @@ def target_interpreter(target: Path) -> Path:
     else:
         print("Target has no uv.lock; resolving its dependency declarations", flush=True)
     if "dependency-groups" in manifest and "dev" in manifest["dependency-groups"]:
-        command.extend(["--group", "dev"])
+        command.extend(["--no-default-groups", "--group", "dev"])
     elif (
         "optional-dependencies" in manifest["project"]
         and "dev" in manifest["project"]["optional-dependencies"]

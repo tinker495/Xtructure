@@ -41,27 +41,36 @@ def _normalize_dep(dep: str) -> str:
     return "".join(dep.split()).replace('"', "'")
 
 
-def _has_cuda_tpu_conflict(manifest: dict[str, object]) -> bool:
-    tool = manifest.get("tool")
-    if not isinstance(tool, dict):
-        return False
-    uv_cfg = tool.get("uv")
-    if not isinstance(uv_cfg, dict):
-        return False
-    conflicts = uv_cfg.get("conflicts")
+def _has_conflict_pair(conflicts: object, left: tuple[str, str], right: tuple[str, str]) -> bool:
     if not isinstance(conflicts, list):
         return False
     for group in conflicts:
         if not isinstance(group, list):
             continue
-        extras = {
-            item.get("extra")
+        entries = {
+            (key, val)
             for item in group
-            if isinstance(item, dict) and isinstance(item.get("extra"), str)
+            if isinstance(item, dict)
+            for key in ("extra", "group")
+            if isinstance((val := item.get(key)), str)
         }
-        if {"cuda", "tpu"}.issubset(extras):
+        if {left, right}.issubset(entries):
             return True
     return False
+
+
+def _has_cuda_tpu_conflicts(manifest: dict[str, object]) -> tuple[bool, bool]:
+    tool = manifest.get("tool")
+    if not isinstance(tool, dict):
+        return False, False
+    uv_cfg = tool.get("uv")
+    if not isinstance(uv_cfg, dict):
+        return False, False
+    conflicts = uv_cfg.get("conflicts")
+    return (
+        _has_conflict_pair(conflicts, ("extra", "cuda"), ("extra", "tpu")),
+        _has_conflict_pair(conflicts, ("group", "cuda"), ("extra", "tpu")),
+    )
 
 
 def _check_accelerator_extra(
@@ -88,6 +97,13 @@ def _check_accelerator_extra(
 
 
 def check_pyproject_contracts(root: Path) -> list[str]:
+    """Verify packaging separation between published base deps, extras, and local CUDA defaults.
+
+    Author: tinker495 (issue #139)
+    Rationale: Keep `[project].dependencies` free of CUDA/TPU plugins so TPU and pre-installed
+    JAX installs never pull CUDA wheels, while `[dependency-groups].cuda` + `default-groups`
+    keep local repository `uv sync` defaulting to Linux CUDA without polluting downstream packages.
+    """
     errors: list[str] = []
     manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     project = manifest.get("project", {})
@@ -134,13 +150,42 @@ def check_pyproject_contracts(root: Path) -> list[str]:
                 "fold runtime dependencies into [project].dependencies."
             )
 
-    if not _has_cuda_tpu_conflict(manifest):
+    dep_groups = manifest.get("dependency-groups", {})
+    cuda_group_raw = dep_groups.get("cuda") if isinstance(dep_groups, dict) else None
+    cuda_group = (
+        [_normalize_dep(dep) for dep in cuda_group_raw] if isinstance(cuda_group_raw, list) else []
+    )
+    if not any(dep.startswith("jax[cuda]>=0.11.2;sys_platform=='linux'") for dep in cuda_group):
+        errors.append(
+            "pyproject.toml [dependency-groups].cuda must declare "
+            "`jax[cuda]>=0.11.2; sys_platform == 'linux'` for default local Linux `uv sync`."
+        )
+    if any(dep.startswith(("jax[tpu]", "libtpu")) for dep in cuda_group):
+        errors.append("pyproject.toml [dependency-groups].cuda must not include TPU packages.")
+
+    uv_cfg = manifest.get("tool", {}).get("uv", {})
+    default_groups = uv_cfg.get("default-groups") if isinstance(uv_cfg, dict) else None
+    if not isinstance(default_groups, list) or not {"dev", "cuda"}.issubset(
+        g for g in default_groups if isinstance(g, str)
+    ):
+        errors.append(
+            "pyproject.toml [tool.uv].default-groups must include both `'dev'` and `'cuda'` "
+            "so local `uv sync` installs Linux CUDA by default."
+        )
+
+    has_extra_conflict, has_group_conflict = _has_cuda_tpu_conflicts(manifest)
+    if not has_extra_conflict:
         errors.append(
             "pyproject.toml [tool.uv].conflicts must declare `{ extra = 'cuda' }` and "
             "`{ extra = 'tpu' }` as mutually exclusive."
         )
+    if not has_group_conflict:
+        errors.append(
+            "pyproject.toml [tool.uv].conflicts must declare `{ group = 'cuda' }` and "
+            "`{ extra = 'tpu' }` as mutually exclusive."
+        )
 
-    uv_sources = manifest.get("tool", {}).get("uv", {}).get("sources", {})
+    uv_sources = uv_cfg.get("sources", {}) if isinstance(uv_cfg, dict) else {}
     for pkg in EXPECTED_GIT_DEPS:
         if pkg in uv_sources:
             errors.append(
@@ -188,7 +233,13 @@ def _extract_top_level_str_assign(path: Path, name: str) -> str | None:
     return None
 
 
-def _export_locked_packages(root: Path, extras: tuple[str, ...]) -> tuple[int, set[str], str]:
+def _export_locked_packages(
+    root: Path,
+    *,
+    extras: tuple[str, ...] = (),
+    groups: tuple[str, ...] = (),
+    no_default_groups: bool = True,
+) -> tuple[int, set[str], str]:
     cmd = [
         "uv",
         "--no-config",
@@ -196,11 +247,14 @@ def _export_locked_packages(root: Path, extras: tuple[str, ...]) -> tuple[int, s
         "--project",
         str(root),
         "--locked",
-        "--no-dev",
         "--no-hashes",
         "--no-annotate",
         "--no-header",
     ]
+    if no_default_groups:
+        cmd.append("--no-default-groups")
+    for group in groups:
+        cmd.extend(["--group", group])
     for extra in extras:
         cmd.extend(["--extra", extra])
     proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False, timeout=30)
@@ -218,20 +272,97 @@ def _export_locked_packages(root: Path, extras: tuple[str, ...]) -> tuple[int, s
 
 
 def check_accelerator_lock_separation(root: Path) -> list[str]:
+    """Verify locked uv resolutions keep package base/TPU/CI CUDA-free while default uv sync uses CUDA.
+
+    Author: tinker495 (issue #139)
+    Rationale: Regression guard ensuring `uv.lock` resolves five intended environments without
+    accidental CUDA/TPU cross-contamination, and rejects mixed CUDA+TPU selections under uv:
+      1. Package base (`--no-default-groups`): CPU/pre-installed JAX installs stay plugin-free.
+      2. TPU extra (`--no-default-groups --extra tpu`): pulls `libtpu` without `jax-cuda*`/`nvidia-*`.
+      3. CUDA extra (`--no-default-groups --extra cuda`): pulls `jax-cuda*` without `libtpu`.
+      4. Local default (`uv sync`): includes `jax-cuda*` on Linux via `[tool.uv].default-groups`.
+      5. CPU CI dev (`--no-default-groups --group dev`): keeps CI lint/type/CPU-test envs CUDA-free.
+      6. Conflict checks: both `cuda`+`tpu` extras and default `cuda` group + `tpu` extra fail.
+    """
     if not (root / "uv.lock").is_file():
         return ["uv.lock is missing."]
     errors: list[str] = []
-    # (label, extras, required_exact, required_prefixes, forbidden_prefixes)
+    # (label, no_default_groups, extras, groups, required_exact, required_prefixes, forbidden_prefixes)
     cases: tuple[
-        tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...
+        tuple[
+            str,
+            bool,
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+        ],
+        ...,
     ] = (
-        ("default (no extras)", (), ("jax", "jaxlib"), (), ("jax-cuda", "nvidia-", "libtpu")),
-        ("--extra tpu", ("tpu",), ("jax", "jaxlib"), ("libtpu",), ("jax-cuda", "nvidia-")),
-        ("--extra cuda", ("cuda",), ("jax", "jaxlib"), ("jax-cuda",), ("libtpu",)),
+        (
+            "package base (--no-default-groups)",
+            True,
+            (),
+            (),
+            ("jax", "jaxlib"),
+            (),
+            ("jax-cuda", "nvidia-", "libtpu"),
+        ),
+        (
+            "TPU extra (--no-default-groups --extra tpu)",
+            True,
+            ("tpu",),
+            (),
+            ("jax", "jaxlib"),
+            ("libtpu",),
+            ("jax-cuda", "nvidia-"),
+        ),
+        (
+            "CUDA extra (--no-default-groups --extra cuda)",
+            True,
+            ("cuda",),
+            (),
+            ("jax", "jaxlib"),
+            ("jax-cuda",),
+            ("libtpu",),
+        ),
+        (
+            "local default (uv sync)",
+            False,
+            (),
+            (),
+            ("jax", "jaxlib"),
+            ("jax-cuda",),
+            ("libtpu",),
+        ),
+        (
+            "CPU CI dev (--no-default-groups --group dev)",
+            True,
+            (),
+            ("dev",),
+            ("jax", "jaxlib"),
+            (),
+            ("jax-cuda", "nvidia-", "libtpu"),
+        ),
+    )
+    conflict_cases: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
+        ("--no-default-groups --extra cuda --extra tpu", True, ("cuda", "tpu")),
+        ("default cuda group + --extra tpu", False, ("tpu",)),
     )
     try:
-        for label, extras, required_exact, required_prefixes, forbidden_prefixes in cases:
-            code, pkgs, detail = _export_locked_packages(root, extras)
+        for (
+            label,
+            no_default_groups,
+            extras,
+            groups,
+            required_exact,
+            required_prefixes,
+            forbidden_prefixes,
+        ) in cases:
+            code, pkgs, detail = _export_locked_packages(
+                root, extras=extras, groups=groups, no_default_groups=no_default_groups
+            )
             if code != 0:
                 errors.append(f"`uv export` for {label} failed (exit {code}): {detail}")
                 continue
@@ -250,12 +381,15 @@ def check_accelerator_lock_separation(root: Path) -> list[str]:
                     + ", ".join(leaked)
                 )
 
-        conflict_code, _, _ = _export_locked_packages(root, ("cuda", "tpu"))
-        if conflict_code == 0:
-            errors.append(
-                "`uv export --extra cuda --extra tpu` unexpectedly succeeded; "
-                "cuda and tpu extras must conflict in uv.lock."
+        for label, no_default_groups, extras in conflict_cases:
+            conflict_code, _, _ = _export_locked_packages(
+                root, extras=extras, no_default_groups=no_default_groups
             )
+            if conflict_code == 0:
+                errors.append(
+                    f"`uv export` for {label} unexpectedly succeeded; "
+                    "CUDA and TPU must conflict in uv.lock."
+                )
     except FileNotFoundError:
         return ["`uv` executable is required to verify accelerator lock separation."]
 

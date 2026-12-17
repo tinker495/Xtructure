@@ -28,7 +28,7 @@ jobs:
         uses: astral-sh/setup-uv@v6
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --no-default-groups --group dev
 
       - name: Build Sphinx documentation
         run: uv run make -C docs html

@@ -24,7 +24,7 @@ full rationale, breakdown of supporting utilities, and a worked example.
 
 ## Installation
 
-`xtructure` ships a single package, runtime path, and public API across GPU, TPU, and CPU. Accelerator backend plugins are separated into mutually exclusive optional extras (`cuda` and `tpu`), while benchmark visualization dependencies (`matplotlib`, `tyro`) are included by default:
+`xtructure` ships a single package, runtime path, and public API across GPU, TPU, and CPU. Accelerator backend plugins are separated into `cuda` and `tpu` optional extras (while benchmark visualization dependencies `matplotlib` and `tyro` are included by default), so installing only `xtructure[tpu]` or plain `xtructure` never pulls `jax-cuda*` or `nvidia-*` wheels:
 
 - **Linux GPU (CUDA):**
 
@@ -58,7 +58,9 @@ uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
 pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
 ```
 
-- **Local development:** run `uv sync --group dev` (CPU/docs/lint/tests), `uv sync --group dev --extra cuda` (Linux CUDA), or `uv sync --group dev --extra tpu` (TPU), then use `uv run pytest` for tests and `uv run ty check` for the library and benchmarks. For PRs targeting `main`, run `uv run python .github/scripts/check_types.py --base origin/main` to check for new errors.
+> **Note:** Mutual exclusivity between `cuda` and `tpu` (`[tool.uv].conflicts`) is enforced by `uv` only. `pip` does not read `[tool.uv]`, so specifying both extras together (for example `pip install "xtructure[cuda,tpu]"`) can install both CUDA and TPU plugins.
+
+- **Local development (defaults to Linux CUDA):** run `uv sync` inside the repository to install `dev` and Linux `jax[cuda]` by default via `[tool.uv].default-groups = ["dev", "cuda"]` (`uv sync --no-default-groups --group dev` for a CPU-only CI/dev environment, or `uv sync --no-group cuda --extra tpu` for a CUDA-free TPU environment with dev tools). Then use `uv run pytest` for tests and `uv run ty check` for the library and benchmarks. For PRs targeting `main`, run `uv run python .github/scripts/check_types.py --base origin/main` to check for new errors.
 
 ## Documentation
 

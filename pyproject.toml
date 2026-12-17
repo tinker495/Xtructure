@@ -43,6 +43,7 @@ docs = [
 tpu = ["jax[tpu]>=0.11.2"]
 
 [dependency-groups]
+cuda = ["jax[cuda]>=0.11.2; sys_platform == 'linux'"]
 dev = [
     "xtructure[docs]",
     "pre-commit",
@@ -77,9 +78,14 @@ per-file-ignores = { "__init__.py" = ["F401"] }
 known-first-party = ["xtructure", "xtructure_benchmarks"]
 
 [tool.uv]
+default-groups = ["dev", "cuda"]
 conflicts = [
     [
         { extra = "cuda" },
+        { extra = "tpu" },
+    ],
+    [
+        { group = "cuda" },
         { extra = "tpu" },
     ],
 ]

@@ -9,6 +9,9 @@ resolution-markers = [
 conflicts = [[
     { package = "xtructure", extra = "cuda" },
     { package = "xtructure", extra = "tpu" },
+], [
+    { package = "xtructure", extra = "tpu" },
+    { package = "xtructure", group = "cuda" },
 ]]
 
 [[package]]
@@ -455,7 +458,7 @@ wheels = [
 
 [package.optional-dependencies]
 cuda = [
-    { name = "jax-cuda12-plugin", extra = ["with-cuda"], marker = "extra == 'extra-9-xtructure-cuda'" },
+    { name = "jax-cuda12-plugin", extra = ["with-cuda"], marker = "extra == 'extra-9-xtructure-cuda' or extra != 'extra-9-xtructure-tpu' or extra == 'group-9-xtructure-cuda'" },
     { name = "jaxlib" },
 ]
 tpu = [
@@ -1840,6 +1843,7 @@ wheels = [
 name = "xtructure"
 version = "0.1.5"
 source = { editable = "." }
+default-groups = ["cuda", "dev"]
 dependencies = [
     { name = "absl-py" },
     { name = "chex" },
@@ -1854,7 +1858,7 @@ dependencies = [
 
 [package.optional-dependencies]
 cuda = [
-    { name = "jax", extra = ["cuda"], marker = "extra == 'extra-9-xtructure-cuda'" },
+    { name = "jax", extra = ["cuda"], marker = "extra == 'extra-9-xtructure-cuda' or (extra == 'extra-9-xtructure-tpu' and extra == 'group-9-xtructure-cuda')" },
 ]
 docs = [
     { name = "myst-parser" },
@@ -1867,6 +1871,9 @@ tpu = [
 ]
 
 [package.dev-dependencies]
+cuda = [
+    { name = "jax", extra = ["cuda"], marker = "(sys_platform == 'linux' and extra != 'extra-9-xtructure-tpu') or (extra == 'extra-9-xtructure-cuda' and extra == 'extra-9-xtructure-tpu') or (extra == 'extra-9-xtructure-tpu' and extra == 'group-9-xtructure-cuda')" },
+]
 dev = [
     { name = "pre-commit" },
     { name = "pytest" },
@@ -1895,6 +1902,7 @@ requires-dist = [
 provides-extras = ["cuda", "docs", "tpu"]
 
 [package.metadata.requires-dev]
+cuda = [{ name = "jax", extras = ["cuda"], marker = "sys_platform == 'linux'", specifier = ">=0.11.2" }]
 dev = [
     { name = "pre-commit" },
     { name = "pytest", specifier = ">=7.0.0" },
