@@ -8,6 +8,7 @@ import tyro
 
 from xtructure import BGPQ, Xtructurable
 from xtructure_benchmarks.common import (
+    RESULTS_DIR,
     BenchmarkValue,
     check_system_load,
     get_system_info,
@@ -218,10 +219,11 @@ def run_benchmarks(
         results["python"].setdefault("insert_ops_per_sec", []).append(best_insert_stats)
         results["python"].setdefault("delete_ops_per_sec", []).append(python_delete_stats)
 
-    # Validate and save results
+    # Validate and save results to the package results directory
     validate_results_schema(results)
-    output_path = "xtructure_benchmarks/results/heap_results.json"
-    with open(output_path, "w") as f:
+    output_path = RESULTS_DIR / "heap_results.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w") as f:
         json.dump(results, f, indent=4)
 
     print(f"Heap benchmark results saved to {output_path}")

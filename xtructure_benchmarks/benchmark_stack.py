@@ -4,6 +4,7 @@ import tyro
 
 from xtructure import Stack
 from xtructure_benchmarks.common import (
+    RESULTS_DIR,
     PythonBenchmarkValue,
     parse_batch_sizes,
     run_linear_container_benchmarks,
@@ -37,7 +38,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
         mode=mode,
         trials=trials,
         batch_sizes=batch_sizes,
-        output_path="xtructure_benchmarks/results/stack_results.json",
+        output_path=RESULTS_DIR / "stack_results.json",
         title="Stack Performance Results",
     )
 

@@ -6,6 +6,7 @@ import tyro
 
 from xtructure import HashTable
 from xtructure_benchmarks.common import (
+    RESULTS_DIR,
     BenchmarkValue,
     check_system_load,
     get_system_info,
@@ -152,10 +153,11 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
         results["python"].setdefault("insert_ops_per_sec", []).append(best_python_insert_stats)
         results["python"].setdefault("lookup_ops_per_sec", []).append(python_lookup_stats)
 
-    # Validate and save results to the correct directory
+    # Validate and save results to the package results directory
     validate_results_schema(results)
-    output_path = "xtructure_benchmarks/results/hashtable_results.json"
-    with open(output_path, "w") as f:
+    output_path = RESULTS_DIR / "hashtable_results.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w") as f:
         json.dump(results, f, indent=4)
 
     print(f"HashTable benchmark results saved to {output_path}")

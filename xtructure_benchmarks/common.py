@@ -13,6 +13,8 @@ import numpy as np
 
 from xtructure import FieldDescriptor, Xtructurable
 
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+
 
 def parse_batch_sizes(value: str) -> Optional[List[int]]:
     """Parse the benchmark CLI's comma-separated batch-size option."""
@@ -294,7 +296,7 @@ def run_linear_container_benchmarks(
     mode: str = "kernel",
     trials: int = 10,
     batch_sizes: Optional[List[int]] = None,
-    output_path: str,
+    output_path: str | Path,
     title: str,
 ) -> None:
     """Run the shared Queue/Stack benchmark shape."""
