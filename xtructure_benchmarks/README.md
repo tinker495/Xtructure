@@ -15,9 +15,9 @@ The following data structures are benchmarked:
 Ensure you have the necessary libraries installed with uv:
 
 ```bash
-uv add "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"
+uv add "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"
 ```
-Linux installations automatically pull `jax[cuda]`, `tyro`, and `matplotlib` by default.
+Benchmark dependencies (`tyro` and `matplotlib`) are included by default; select `xtructure[cuda]` for Linux CUDA, `xtructure[tpu]` for TPU, or plain `xtructure` on CPU / pre-installed JAX environments.
 
 ## Usage
 

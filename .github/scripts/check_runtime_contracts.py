@@ -41,6 +41,52 @@ def _normalize_dep(dep: str) -> str:
     return "".join(dep.split()).replace('"', "'")
 
 
+def _has_cuda_tpu_conflict(manifest: dict[str, object]) -> bool:
+    tool = manifest.get("tool")
+    if not isinstance(tool, dict):
+        return False
+    uv_cfg = tool.get("uv")
+    if not isinstance(uv_cfg, dict):
+        return False
+    conflicts = uv_cfg.get("conflicts")
+    if not isinstance(conflicts, list):
+        return False
+    for group in conflicts:
+        if not isinstance(group, list):
+            continue
+        extras = {
+            item.get("extra")
+            for item in group
+            if isinstance(item, dict) and isinstance(item.get("extra"), str)
+        }
+        if {"cuda", "tpu"}.issubset(extras):
+            return True
+    return False
+
+
+def _check_accelerator_extra(
+    optional: dict[str, object],
+    extra_name: str,
+    required_prefix: str,
+    forbidden_prefixes: tuple[str, ...],
+    forbidden_label: str,
+) -> list[str]:
+    errors: list[str] = []
+    raw_deps = optional.get(extra_name)
+    deps = [_normalize_dep(dep) for dep in raw_deps] if isinstance(raw_deps, list) else []
+    if not any(dep.startswith(required_prefix) for dep in deps):
+        errors.append(
+            f"pyproject.toml [project.optional-dependencies].{extra_name} must declare "
+            f"`{required_prefix}`."
+        )
+    if any(dep.startswith(forbidden_prefixes) for dep in deps):
+        errors.append(
+            f"pyproject.toml [project.optional-dependencies].{extra_name} must not include "
+            f"{forbidden_label} packages."
+        )
+    return errors
+
+
 def check_pyproject_contracts(root: Path) -> list[str]:
     errors: list[str] = []
     manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
@@ -48,19 +94,51 @@ def check_pyproject_contracts(root: Path) -> list[str]:
     deps: list[str] = list(project.get("dependencies", ()))
     normalized = [_normalize_dep(dep) for dep in deps]
 
-    if not any(dep.startswith("jax[cuda]>=0.11.2;sys_platform=='linux'") for dep in normalized):
+    if not any(dep.startswith("jax>=0.11.2") and ";" not in dep for dep in normalized):
         errors.append(
-            "pyproject.toml must declare `jax[cuda]>=0.11.2; sys_platform == 'linux'` "
-            "in [project].dependencies so default Linux installs include CUDA."
+            "pyproject.toml must declare base `jax>=0.11.2` without accelerator extras "
+            "or platform markers in [project].dependencies."
         )
 
+    for raw, norm in zip(deps, normalized):
+        if norm.startswith(("jax[cuda]", "jax[tpu]", "jax-cuda", "libtpu", "nvidia-")):
+            errors.append(
+                f"pyproject.toml [project].dependencies must not declare accelerator plugin `{raw}`; "
+                "move backend plugins to [project.optional-dependencies]."
+            )
+
     optional = project.get("optional-dependencies", {})
-    for forbidden_extra in ("cuda", "gpu", "benchmark", "logging", "train"):
+    errors.extend(
+        _check_accelerator_extra(
+            optional,
+            "cuda",
+            "jax[cuda]>=0.11.2",
+            ("jax[tpu]", "libtpu"),
+            "TPU",
+        )
+    )
+    errors.extend(
+        _check_accelerator_extra(
+            optional,
+            "tpu",
+            "jax[tpu]>=0.11.2",
+            ("jax[cuda]", "jax-cuda", "nvidia-"),
+            "CUDA",
+        )
+    )
+
+    for forbidden_extra in ("gpu", "benchmark", "logging", "train"):
         if forbidden_extra in optional:
             errors.append(
                 f"pyproject.toml must not define optional extra `{forbidden_extra}`; "
                 "fold runtime dependencies into [project].dependencies."
             )
+
+    if not _has_cuda_tpu_conflict(manifest):
+        errors.append(
+            "pyproject.toml [tool.uv].conflicts must declare `{ extra = 'cuda' }` and "
+            "`{ extra = 'tpu' }` as mutually exclusive."
+        )
 
     uv_sources = manifest.get("tool", {}).get("uv", {}).get("sources", {})
     for pkg in EXPECTED_GIT_DEPS:
@@ -108,6 +186,80 @@ def _extract_top_level_str_assign(path: Path, name: str) -> str | None:
         ):
             return node.value.value
     return None
+
+
+def _export_locked_packages(root: Path, extras: tuple[str, ...]) -> tuple[int, set[str], str]:
+    cmd = [
+        "uv",
+        "--no-config",
+        "export",
+        "--project",
+        str(root),
+        "--locked",
+        "--no-dev",
+        "--no-hashes",
+        "--no-annotate",
+        "--no-header",
+    ]
+    for extra in extras:
+        cmd.extend(["--extra", extra])
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False, timeout=30)
+    if proc.returncode != 0:
+        return proc.returncode, set(), proc.stderr.strip() or proc.stdout.strip()
+    packages: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        pkg = re.split(r"[=<>!~;@\s\[]", line, maxsplit=1)[0].strip().lower()
+        if pkg:
+            packages.add(pkg)
+    return 0, packages, ""
+
+
+def check_accelerator_lock_separation(root: Path) -> list[str]:
+    if not (root / "uv.lock").is_file():
+        return ["uv.lock is missing."]
+    errors: list[str] = []
+    # (label, extras, required_exact, required_prefixes, forbidden_prefixes)
+    cases: tuple[
+        tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...
+    ] = (
+        ("default (no extras)", (), ("jax", "jaxlib"), (), ("jax-cuda", "nvidia-", "libtpu")),
+        ("--extra tpu", ("tpu",), ("jax", "jaxlib"), ("libtpu",), ("jax-cuda", "nvidia-")),
+        ("--extra cuda", ("cuda",), ("jax", "jaxlib"), ("jax-cuda",), ("libtpu",)),
+    )
+    try:
+        for label, extras, required_exact, required_prefixes, forbidden_prefixes in cases:
+            code, pkgs, detail = _export_locked_packages(root, extras)
+            if code != 0:
+                errors.append(f"`uv export` for {label} failed (exit {code}): {detail}")
+                continue
+            missing = [pkg for pkg in required_exact if pkg not in pkgs]
+            missing.extend(
+                prefix
+                for prefix in required_prefixes
+                if not any(pkg.startswith(prefix) for pkg in pkgs)
+            )
+            if missing:
+                errors.append(f"{label} locked resolution must include: " + ", ".join(missing))
+            leaked = sorted(pkg for pkg in pkgs if pkg.startswith(forbidden_prefixes))
+            if leaked:
+                errors.append(
+                    f"{label} locked resolution must not pull forbidden packages: "
+                    + ", ".join(leaked)
+                )
+
+        conflict_code, _, _ = _export_locked_packages(root, ("cuda", "tpu"))
+        if conflict_code == 0:
+            errors.append(
+                "`uv export --extra cuda --extra tpu` unexpectedly succeeded; "
+                "cuda and tpu extras must conflict in uv.lock."
+            )
+    except FileNotFoundError:
+        return ["`uv` executable is required to verify accelerator lock separation."]
+
+    return errors
 
 
 def check_version_consistency(root: Path) -> list[str]:
@@ -467,6 +619,7 @@ def main() -> int:
 
     errors: list[str] = []
     errors.extend(check_pyproject_contracts(root))
+    errors.extend(check_accelerator_lock_separation(root))
     errors.extend(check_version_consistency(root))
     errors.extend(
         check_lockfile_main_commits(

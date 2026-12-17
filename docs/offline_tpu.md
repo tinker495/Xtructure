@@ -7,22 +7,26 @@ about timing, peak memory or correctness on physical TPU hardware.
 
 ## Keep the compiler separate from CUDA
 
-Run these commands on Linux from the directory containing the `Xtructure/`
-checkout. The default Linux package includes CUDA even when selecting the
-TPU extra. Create a fresh environment, install the CPU and TPU dependencies
-explicitly, then attach the checkout without resolving its dependencies again.
+`xtructure` exposes a single package, runtime path, and public API across GPU, TPU, and CPU. Accelerator backend plugins live in mutually exclusive extras (`xtructure[cuda]` vs. `xtructure[tpu]`), so TPU installations never pull CUDA or `nvidia-*` wheels:
+
+| Environment | Recommended install command |
+| --- | --- |
+| Linux GPU (CUDA) | `pip install "xtructure[cuda] @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| Cloud TPU VM (fresh environment) | `pip install "xtructure[tpu] @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| Pre-installed TPU JAX (Kaggle `v5e-8`, Colab `v5e-1` / `v6e-1`) | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
+| CPU / macOS / Windows | `pip install "xtructure @ git+https://github.com/tinker495/Xtructure.git@main"` |
+
+For pre-installed TPU notebooks whose runtime already ships `jax>=0.11.2` and `libtpu`, plain `xtructure` reuses the existing TPU JAX runtime directly; if the pre-installed JAX release is older than `0.11.2`, install `xtructure[tpu]` instead.
+
+To create an isolated offline TPU environment from a parent checkout directory containing `Xtructure/`, install the `[tpu]` extra directly (passing `--no-config` prevents an outer umbrella `pyproject.toml` from injecting workspace CUDA overrides):
 
 ```bash
 uv venv --python 3.12 runs/xtructure-135/tpu-env
-uv pip install --python runs/xtructure-135/tpu-env/bin/python 'jax[tpu]==0.12.1' jaxlib==0.12.1 libtpu==0.0.53.2 chex==0.1.92 jaxtyping==0.3.11 numpy==2.5.5 rich==15.0.0 matplotlib==3.11.2 tyro==1.0.17 absl-py typing-extensions
-uv --no-config pip install --python runs/xtructure-135/tpu-env/bin/python --no-deps -e ./Xtructure
+uv --no-config pip install --python runs/xtructure-135/tpu-env/bin/python -e './Xtructure[tpu]'
 uv pip list --editable --python runs/xtructure-135/tpu-env/bin/python
 ```
 
-Check that the last command lists this checkout. The `--no-config` option
-prevents workspace dependency overrides from substituting a registry package.
-Use a separate development environment with JAX 0.12.1 and the same editable
-checkout for CPU execution. The CPU checks need no TPU plugin.
+Inside a standalone `Xtructure/` checkout, `uv sync --locked --extra tpu` sets up the same CUDA-free TPU environment. Check that `uv pip list --editable` lists this checkout and contains no `jax-cuda*` or `nvidia-*` packages. Use a separate development environment with JAX 0.12.1 and the same editable checkout for CPU execution; the CPU checks need no TPU plugin.
 
 ## Run the local driver
 
