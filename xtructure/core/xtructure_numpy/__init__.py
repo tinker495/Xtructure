@@ -7,10 +7,14 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
 
+from xtructure.core.array_ops import _update_array_on_condition
 from xtructure.core.protocol import Xtructurable
 
-from . import dataclass_ops as _dc
-from .array_ops import _update_array_on_condition
+from .dataclass_ops import batch_ops as _dc_batch
+from .dataclass_ops import fill_ops as _dc_fill
+from .dataclass_ops import logical_ops as _dc_logical
+from .dataclass_ops import shape_ops as _dc_shape
+from .dataclass_ops import unique_ops as _dc_unique
 
 _XtructureT = TypeVar("_XtructureT", bound=Xtructurable)
 
@@ -81,7 +85,7 @@ def concat(arrays, /, *, axis: int | None = 0):
             return arrays_list[0]._map_data(
                 lambda *xs: jnp.concatenate(xs, axis=None), *arrays_list[1:]
             )
-        return _dc.concat(arrays_list, axis=axis)
+        return _dc_batch.concat(arrays_list, axis=axis)
     return jnp.concat(arrays_list, axis=axis)
 
 
@@ -106,7 +110,7 @@ def concatenate(arrays, axis: int | None = 0, dtype: Any | None = None) -> Xtruc
             return arrays_list[0]._map_data(
                 lambda *xs: jnp.concatenate(xs, axis=None), *arrays_list[1:]
             )
-        return _dc.concat(arrays_list, axis=axis)
+        return _dc_batch.concat(arrays_list, axis=axis)
     return jnp.concatenate(arrays_list, axis=axis, dtype=dtype)
 
 
@@ -132,7 +136,7 @@ def pad(
     array: _XtructureT | ArrayLike, pad_width: Any, mode: str | Any = "constant", **kwargs: Any
 ) -> _XtructureT | jax.Array:
     if isinstance(array, Xtructurable):
-        return _dc.pad(array, pad_width, mode=mode, **kwargs)
+        return _dc_batch.pad(array, pad_width, mode=mode, **kwargs)
     return jnp.pad(array, pad_width, mode=mode, **kwargs)
 
 
@@ -154,7 +158,7 @@ def stack(
     arrays_list = list(arrays)
     if _check_homogeneous_inputs("stack", arrays_list):
         _reject_dataclass_kwargs("stack", out=out, dtype=dtype)
-        return _dc.stack(arrays_list, axis=axis)
+        return _dc_batch.stack(arrays_list, axis=axis)
     return jnp.stack(arrays_list, axis=axis, out=out, dtype=dtype)
 
 
@@ -271,7 +275,7 @@ def where(
             if jax.tree_util.tree_structure(x) != jax.tree_util.tree_structure(y):
                 raise TypeError("x and y must have the same tree structure.")
         _reject_dataclass_kwargs("where", size=size, fill_value=fill_value)
-        return _dc.where(condition, x, y)
+        return _dc_logical.where(condition, x, y)
     if isinstance(y, Xtructurable):
         if x is None:
             raise TypeError("x and y must be provided for xtructure dataclass inputs.")
@@ -286,7 +290,7 @@ def where(
 
 
 def where_no_broadcast(condition: Any, x: Any, y: Any) -> Any:
-    return _dc.where_no_broadcast(condition, x, y)
+    return _dc_logical.where_no_broadcast(condition, x, y)
 
 
 @overload
@@ -372,7 +376,7 @@ def take_along_axis(
 ):
     if isinstance(arr, Xtructurable):
         _reject_dataclass_kwargs("take_along_axis", out_sharding=out_sharding)
-        return _dc.take_along_axis(
+        return _dc_batch.take_along_axis(
             arr,
             indices,
             axis=axis,
@@ -405,7 +409,7 @@ def tile(
     A: _XtructureT | ArrayLike, reps: SupportsIndex | Sequence[SupportsIndex]
 ) -> _XtructureT | jax.Array:
     if isinstance(A, Xtructurable):
-        return _dc.tile(A, reps)
+        return _dc_batch.tile(A, reps)
     return jnp.tile(A, reps)
 
 
@@ -430,7 +434,7 @@ def unique_mask(
     return_index: bool = False,
     return_inverse: bool = False,
 ) -> Any:
-    return _dc.unique_mask(
+    return _dc_unique.unique_mask(
         val,
         key=key,
         filled=filled,
@@ -479,7 +483,7 @@ def update_on_condition(
                 raise TypeError(
                     "values_to_set must have the same tree structure as dataclass_instance."
                 )
-        return _dc.update_on_condition(
+        return _dc_logical.update_on_condition(
             dataclass_instance,
             indices,
             condition,
@@ -507,13 +511,13 @@ def expand_dims(a: ArrayLike, axis: int | Sequence[int]) -> jax.Array: ...
 
 def expand_dims(a, axis: int | Sequence[int]) -> Xtructurable | jax.Array:
     if isinstance(a, Xtructurable):
-        return _dc.expand_dims(a, axis=axis)
+        return _dc_shape.expand_dims(a, axis=axis)
     return jnp.expand_dims(a, axis=axis)
 
 
 def squeeze(a, axis: int | Sequence[int] | None = None):
     if isinstance(a, Xtructurable):
-        return _dc.squeeze(a, axis=axis)
+        return _dc_shape.squeeze(a, axis=axis)
     return jnp.squeeze(a, axis=axis)
 
 
@@ -529,7 +533,7 @@ def repeat(
         _reject_dataclass_kwargs(
             "repeat", total_repeat_length=total_repeat_length, out_sharding=out_sharding
         )
-        return _dc.repeat(a, repeats, axis=axis)
+        return _dc_shape.repeat(a, repeats, axis=axis)
     return jnp.repeat(
         a,
         repeats,
@@ -541,7 +545,7 @@ def repeat(
 
 def split(ary, indices_or_sections, axis: int = 0):
     if isinstance(ary, Xtructurable):
-        return _dc.split(ary, indices_or_sections, axis=axis)
+        return _dc_batch.split(ary, indices_or_sections, axis=axis)
     return list(jnp.split(ary, indices_or_sections, axis=axis))
 
 
@@ -558,7 +562,7 @@ def full_like(
         _reject_dataclass_kwargs(
             "full_like", dtype=dtype, shape=shape, device=device, out_sharding=out_sharding
         )
-        return _dc.full_like(a, fill_value)
+        return _dc_fill.full_like(a, fill_value)
     return jnp.full_like(
         a,
         fill_value,
@@ -589,7 +593,7 @@ def zeros_like(
             device=device,
             out_sharding=out_sharding,
         )
-        return _dc.zeros_like(a)
+        return _dc_fill.zeros_like(a)
     return jnp.zeros_like(
         a,
         **_like_kwargs(
@@ -619,7 +623,7 @@ def ones_like(
             device=device,
             out_sharding=out_sharding,
         )
-        return _dc.ones_like(a)
+        return _dc_fill.ones_like(a)
     return jnp.ones_like(
         a,
         **_like_kwargs(
