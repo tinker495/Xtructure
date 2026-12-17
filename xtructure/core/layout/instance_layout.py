@@ -8,6 +8,7 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from xtructure.core.base import XtructurableBase
 from xtructure.core.structuredtype import StructuredType
 
 from .type_layout import get_type_layout
@@ -21,9 +22,7 @@ def field_value_shape(value: Any) -> Any:
     Internal Layout Adapter Interface helper: shared between Instance Layout
     construction and the Layout Cache replace fast path.
     """
-    from xtructure.core.protocol import Xtructurable
-
-    if isinstance(value, Xtructurable):
+    if isinstance(value, XtructurableBase):
         return value.layout.shape_tuple
     shape = getattr(value, "shape", None)
     if shape is None:

@@ -9,6 +9,7 @@ from collections import namedtuple
 import jax.numpy as jnp
 import numpy as np
 
+from xtructure.core.base import XtructurableBase
 from xtructure.core.dtype_facts import (
     DTypeKind,
     default_fill_value_for_dtype,
@@ -36,9 +37,9 @@ from .types import (
 
 
 def _field_layout(name: str, descriptor: FieldDescriptor, path: tuple[str, ...]) -> FieldLayout:
-    from xtructure.core.protocol import Xtructurable
-
-    is_nested = isinstance(descriptor.dtype, type) and issubclass(descriptor.dtype, Xtructurable)
+    is_nested = isinstance(descriptor.dtype, type) and issubclass(
+        descriptor.dtype, XtructurableBase
+    )
     fill_value = _layout_fill_value(descriptor, is_nested=is_nested)
     return FieldLayout(
         name=name,

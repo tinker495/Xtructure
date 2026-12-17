@@ -1,10 +1,12 @@
 """Prepare the per-class state and generated members of Xtructurable subclasses."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import get_annotations
 from operator import attrgetter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax.numpy as jnp
 
@@ -14,8 +16,14 @@ from xtructure.core.field_descriptors import _FIELD_DESCRIPTOR_ATTR
 from xtructure.core.layout.type_layout import get_type_layout
 from xtructure.core.layout.types import TypeLayout
 
+from .aggregate_bitpack import add_aggregate_bitpack
+from .base import XtructurableBase
+from .bitpack_accessors import add_bitpack_accessors
 from .display.formatting import _custom_pretty_formatter
 from .indexing import _compile_field_setter
+
+if TYPE_CHECKING:
+    from xtructure.core.protocol import Xtructurable
 
 
 @dataclass(frozen=True)
@@ -29,11 +37,11 @@ class _ClassState:
     condition_setter: Callable[..., Any]
 
 
-def install_xtructure_members(target_cls: type, *, bitpack: str = "auto") -> None:
+def install_xtructure_members(
+    target_cls: type, *, base_cls: type[Xtructurable], bitpack: str = "auto"
+) -> None:
     """Prepare layout facts, user hooks, compiled updates, and packed classes."""
-    from xtructure.core.protocol import Xtructurable
-
-    if not issubclass(target_cls, Xtructurable):
+    if not issubclass(target_cls, base_cls):
         raise TypeError("Class preparation requires an Xtructurable subclass.")
     if bitpack not in ("auto", "aggregate", "field", "off"):
         raise ValueError(
@@ -41,8 +49,8 @@ def install_xtructure_members(target_cls: type, *, bitpack: str = "auto") -> Non
         )
 
     reserved = (
-        set(vars(Xtructurable))
-        | Xtructurable.__annotations__.keys()
+        set(vars(base_cls))
+        | base_cls.__annotations__.keys()
         | {
             _FIELD_DESCRIPTOR_ATTR,
             "__dataclass_fields__",
@@ -62,31 +70,29 @@ def install_xtructure_members(target_cls: type, *, bitpack: str = "auto") -> Non
 
     user_post_init = next(
         (
-            base.__post_init__
+            vars(base)["__post_init__"]
             for base in target_cls.__mro__
-            if base is not Xtructurable and "__post_init__" in vars(base)
+            if base is not base_cls and "__post_init__" in vars(base)
         ),
         None,
     )
     single_formatter = next(
         (
-            base.__str__
+            vars(base)["__str__"]
             for base in target_cls.__mro__
-            if base not in (Xtructurable, object) and "__str__" in vars(base)
+            if base not in (base_cls, XtructurableBase, object) and "__str__" in vars(base)
         ),
         _custom_pretty_formatter,
     )
     # These two extension hooks retain their wrapping contract.
-    target_cls.__post_init__ = Xtructurable.__post_init__
-    target_cls.__str__ = Xtructurable.str
+    target_cls.__post_init__ = base_cls.__post_init__
+    target_cls.__str__ = base_cls.str
     cls = target_cls
     base_dataclass(cls, eq=False, static_fields=("_layout_cache",))
     type_layout = get_type_layout(cls)
     for plan in type_layout.adapter_field_plans:
         if plan.field_kind == "nested":
-            if not isinstance(plan.nested_type, type) or not issubclass(
-                plan.nested_type, Xtructurable
-            ):
+            if not isinstance(plan.nested_type, type) or not issubclass(plan.nested_type, base_cls):
                 raise TypeError(
                     f"Error during method creation for '{cls.__name__}': "
                     f"Nested field '{plan.name}' must declare an Xtructurable subclass."
@@ -131,10 +137,6 @@ def install_xtructure_members(target_cls: type, *, bitpack: str = "auto") -> Non
         )
 
     if aggregate:
-        from .aggregate_bitpack import add_aggregate_bitpack
-
-        add_aggregate_bitpack(cls)
+        add_aggregate_bitpack(cls, base_cls=base_cls)
     if bitpack != "off":
-        from .bitpack_accessors import add_bitpack_accessors
-
         add_bitpack_accessors(cls)

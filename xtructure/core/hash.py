@@ -25,6 +25,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
+from xtructure.core.base import XtructurableBase
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
 from xtructure.core.structuredtype import StructuredType
 
@@ -64,10 +65,9 @@ def leaf_to_bytes(leaf: Any) -> jnp.ndarray:
 
 def tree_to_bytes(value: Any) -> jnp.ndarray:
     """Validate structured nodes eagerly, then encode the PyTree's leaves."""
-    from xtructure.core.protocol import Xtructurable
 
     def validate_node(node: Any) -> bool:
-        if isinstance(node, Xtructurable):
+        if isinstance(node, XtructurableBase):
             node.layout
         # Keep descending through containers and nested structured nodes.
         return False

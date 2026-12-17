@@ -33,14 +33,13 @@ from xtructure.core.layout.types import (
     AggregateLeafLayout,
     AggregateStorage,
 )
-from xtructure.core.protocol import Xtructurable
 
 from .generated import GENERATED_PACKED_ROLE, GENERATED_UNPACKED_VIEW_ROLE, register_generated_class
 
 T = TypeVar("T")
 
 
-def _build_view_types(root_cls: type) -> dict[type, type]:
+def _build_view_types(root_cls: type, *, base_cls: type) -> dict[type, type]:
     """Build a logical view type for each nested owner in the aggregate."""
     view_cache: dict[type, type] = {}
     root_aggregate = get_type_layout(root_cls).aggregate_bitpack
@@ -64,7 +63,7 @@ def _build_view_types(root_cls: type) -> dict[type, type]:
                 )
         View = type(
             view_name,
-            (Xtructurable,),
+            (base_cls,),
             {"__module__": orig.__module__, "__annotations__": annotations},
             bitpack="off",
         )
@@ -76,7 +75,7 @@ def _build_view_types(root_cls: type) -> dict[type, type]:
     return view_cache
 
 
-def add_aggregate_bitpack(cls: type[T]) -> type[T]:
+def add_aggregate_bitpack(cls: type[T], *, base_cls: type) -> type[T]:
     aggregate = get_type_layout(cls).aggregate_bitpack
     if not aggregate.eligible:
         reason = aggregate.reason or "aggregate_bitpack is not eligible for this type."
@@ -88,7 +87,7 @@ def add_aggregate_bitpack(cls: type[T]) -> type[T]:
     dtype = aggregate.storage_dtype
     intrinsic = aggregate.storage_intrinsic_shape
     packed_name = f"{cls.__name__}Packed"
-    view_types = _build_view_types(cls)
+    view_types = _build_view_types(cls, base_cls=base_cls)
 
     def packed_prop(self):
         batch = self.shape
@@ -210,7 +209,7 @@ def add_aggregate_bitpack(cls: type[T]) -> type[T]:
 
     Packed = type(
         packed_name,
-        (AggregateStorage, Xtructurable),
+        (AggregateStorage, base_cls),
         {
             "__module__": cls.__module__,
             "_aggregate_layout": aggregate,

@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from typing_extensions import Self, dataclass_transform
 
+from .base import XtructurableBase
 from .class_setup import _ClassState, install_xtructure_members
 from .display import MAX_PRINT_BATCH_SIZE, SHOW_BATCH_SIZE
 from .display.formatting import _custom_pretty_formatter
@@ -27,7 +28,7 @@ class _Indexable(Protocol):
 
 
 @dataclass_transform(eq_default=False)
-class Xtructurable:
+class Xtructurable(XtructurableBase):
     """A structured JAX dataclass declared by inheritance.
 
     Common behavior lives on this base. Class creation prepares layout facts,
@@ -62,7 +63,7 @@ class Xtructurable:
                 f"{cls.__name__} cannot inherit from an already xtructured class; "
                 "use a plain Python mixin or nested FieldDescriptor composition instead."
             )
-        install_xtructure_members(cls, bitpack=bitpack)
+        install_xtructure_members(cls, base_cls=Xtructurable, bitpack=bitpack)
 
     def __post_init__(self, *args: Any, **kwargs: Any) -> None:
         if self._xtructure_state.user_post_init is not None:
