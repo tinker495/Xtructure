@@ -1,7 +1,14 @@
+from __future__ import annotations
+
+import operator
 from typing import Any, Union
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import ArrayLike
+
+from xtructure.core.dtype_facts import DTypeKind, dtype_kind
 
 
 def _update_array_on_condition(
@@ -120,3 +127,164 @@ def _where_no_broadcast(
         )
 
     return jnp.where(condition, true_values, false_values)
+
+
+def _normalize_axis(axis: int, ndim: int) -> int:
+    """Normalize ``axis`` against ``ndim`` and validate bounds."""
+    if isinstance(axis, bool):
+        raise TypeError(f"axis must be an integer, got {axis!r}.")
+    axis_int = operator.index(axis)
+    if axis_int < -ndim or axis_int >= ndim:
+        raise ValueError(f"axis {axis} is out of bounds for array of dimension {ndim}.")
+    return axis_int if axis_int >= 0 else axis_int + ndim
+
+
+def _order_reversing_key(keys: jax.Array) -> jax.Array:
+    """Transform ``keys`` so descending order maps to ascending order without overflow."""
+    kind = dtype_kind(keys.dtype)
+    if kind is DTypeKind.BOOL:
+        return jnp.logical_not(keys)
+    if kind is DTypeKind.UINT or kind is DTypeKind.INT:
+        return jnp.bitwise_not(keys)
+    if kind is DTypeKind.FLOAT:
+        return -keys
+    raise AssertionError(f"Unhandled DType Kind: {kind!r}")
+
+
+def _compact_positions(mask: ArrayLike, out_size: int) -> tuple[jax.Array, jax.Array]:
+    """Compute stable scatter destinations and valid count for 1D boolean compaction."""
+    mask_arr = jnp.asarray(mask, dtype=jnp.bool_)
+    if mask_arr.ndim != 1:
+        raise ValueError(f"`mask` must be 1D, got shape {mask_arr.shape}.")
+    if out_size < 0:
+        raise ValueError(f"`size` must be non-negative, got {out_size}.")
+    n = mask_arr.shape[0]
+    if n == 0 or out_size == 0:
+        return jnp.full((n,), out_size, dtype=jnp.int32), jnp.int32(0)
+    prefix = jnp.cumsum(mask_arr, dtype=jnp.int32)
+    count = jnp.minimum(prefix[-1], jnp.int32(out_size))
+    dst = jnp.where(mask_arr, prefix - jnp.int32(1), jnp.int32(out_size))
+    return dst, count
+
+
+def _compact_array(
+    data: ArrayLike,
+    mask: ArrayLike,
+    *,
+    size: int | None = None,
+    fill_value: Any = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Compact elements of ``data`` where ``mask`` is True along axis 0."""
+    data_arr = jnp.asarray(data)
+    if data_arr.ndim < 1:
+        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
+    mask_arr = jnp.asarray(mask, dtype=jnp.bool_)
+    if mask_arr.ndim != 1:
+        raise ValueError(f"`mask` must be 1D, got shape {mask_arr.shape}.")
+    if data_arr.shape[0] != mask_arr.shape[0]:
+        raise ValueError(
+            f"`data` leading length {data_arr.shape[0]} must match `mask` length {mask_arr.shape[0]}."
+        )
+    if size is not None:
+        if isinstance(size, bool):
+            raise TypeError(f"`size` must be an integer or None, got {size!r}.")
+        out_size = operator.index(size)
+    else:
+        out_size = data_arr.shape[0]
+    dst, count = _compact_positions(mask_arr, out_size)
+    fv = jnp.asarray(0 if fill_value is None else fill_value, dtype=data_arr.dtype)
+    out = jnp.broadcast_to(fv, (out_size, *data_arr.shape[1:])).astype(data_arr.dtype)
+    if data_arr.shape[0] > 0 and out_size > 0:
+        out = out.at[dst].set(data_arr, unique_indices=True, mode="drop")
+    return out, count
+
+
+def _gather_by_indices(
+    data_arr: jax.Array, indices: jax.Array, axis: int, key_ndim: int
+) -> jax.Array:
+    """Gather from ``data_arr`` using key-shaped ``indices`` along normalized ``axis``."""
+    if key_ndim == 1 and axis == 0:
+        return jnp.take(data_arr, indices, axis=0)
+    expanded = indices
+    for _ in range(data_arr.ndim - indices.ndim):
+        expanded = expanded[..., None]
+    target_shape = list(data_arr.shape)
+    target_shape[axis] = indices.shape[axis]
+    expanded = jnp.broadcast_to(expanded, tuple(target_shape))
+    return jnp.take_along_axis(data_arr, expanded, axis=axis)
+
+
+def _topk_indices(
+    keys_arr: jax.Array, k: int, norm_axis: int, *, largest: bool
+) -> tuple[jax.Array, jax.Array]:
+    """Return ``(top_keys, indices)`` along ``norm_axis`` using ``jax.lax.top_k``."""
+    work_keys = keys_arr if largest else _order_reversing_key(keys_arr)
+    if norm_axis == keys_arr.ndim - 1:
+        _, indices = jax.lax.top_k(work_keys, k)
+    else:
+        moved = jnp.moveaxis(work_keys, norm_axis, -1)
+        _, moved_indices = jax.lax.top_k(moved, k)
+        indices = jnp.moveaxis(moved_indices, -1, norm_axis)
+    top_keys = jnp.take_along_axis(keys_arr, indices, axis=norm_axis)
+    return top_keys, indices
+
+
+def _sort_by_key_array(
+    keys: ArrayLike,
+    data: ArrayLike,
+    *,
+    axis: int = 0,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Sort ``data`` along ``axis`` according to ``keys``."""
+    keys_arr = jnp.asarray(keys)
+    data_arr = jnp.asarray(data)
+    if keys_arr.ndim < 1:
+        raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
+    if data_arr.ndim < keys_arr.ndim or data_arr.shape[: keys_arr.ndim] != keys_arr.shape:
+        raise ValueError(
+            f"`data` leading shape {data_arr.shape[: keys_arr.ndim]} must match `keys` shape {keys_arr.shape}."
+        )
+    norm_axis = _normalize_axis(axis, keys_arr.ndim)
+    if keys_arr.shape[norm_axis] == 0:
+        return keys_arr, data_arr
+    perm = jnp.argsort(keys_arr, axis=norm_axis, stable=stable, descending=descending)
+    sorted_keys = jnp.take_along_axis(keys_arr, perm, axis=norm_axis)
+    sorted_data = _gather_by_indices(data_arr, perm, norm_axis, keys_arr.ndim)
+    return sorted_keys, sorted_data
+
+
+def _topk_array(
+    keys: ArrayLike,
+    data: ArrayLike,
+    k: int,
+    *,
+    axis: int = -1,
+    largest: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Select the top ``k`` entries of ``(keys, data)`` along ``axis``."""
+    keys_arr = jnp.asarray(keys)
+    data_arr = jnp.asarray(data)
+    if keys_arr.ndim < 1:
+        raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
+    if data_arr.ndim < keys_arr.ndim or data_arr.shape[: keys_arr.ndim] != keys_arr.shape:
+        raise ValueError(
+            f"`data` leading shape {data_arr.shape[: keys_arr.ndim]} must match `keys` shape {keys_arr.shape}."
+        )
+    norm_axis = _normalize_axis(axis, keys_arr.ndim)
+    if isinstance(k, bool):
+        raise TypeError(f"`k` must be an integer, got {k!r}.")
+    k_int = operator.index(k)
+    if k_int < 0 or k_int > keys_arr.shape[norm_axis]:
+        raise ValueError(
+            f"`k`={k_int} must be in [0, {keys_arr.shape[norm_axis]}] along axis {axis}."
+        )
+    if k_int == 0:
+        empty_idx = jnp.zeros((0,), dtype=jnp.int32)
+        return jnp.take(keys_arr, empty_idx, axis=norm_axis), jnp.take(
+            data_arr, empty_idx, axis=norm_axis
+        )
+    top_keys, indices = _topk_indices(keys_arr, k_int, norm_axis, largest=largest)
+    top_data = _gather_by_indices(data_arr, indices, norm_axis, keys_arr.ndim)
+    return top_keys, top_data
