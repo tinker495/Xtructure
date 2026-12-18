@@ -216,7 +216,9 @@ def split_uint64_rows_to_uint32(rows: Any) -> jnp.ndarray:
     return jnp.stack((lo, hi), axis=-1).reshape(rows.shape[0], rows.shape[1] * 2)
 
 
-def batched_leaf_to_uint32_rows(leaf: Any, batch_len: int) -> jnp.ndarray:
+def batched_leaf_to_uint32_rows(
+    leaf: Any, batch_len: int, *, normalize_float_zero: bool = False
+) -> jnp.ndarray:
     """Convert a batched PyTree leaf into row-wise canonical ``uint32`` lanes.
 
     Padding is applied per row and per leaf, matching the scalar ``uint32ed``
@@ -229,7 +231,12 @@ def batched_leaf_to_uint32_rows(leaf: Any, batch_len: int) -> jnp.ndarray:
             f"leading batch dimension {batch_len}; got leaf shape {leaf.shape}."
         )
     cast, mode = _uint_lane_policy(leaf.dtype)
-    return _row_pack(cast(leaf), mode, batch_len)
+    staged = cast(leaf)
+    if normalize_float_zero and dtype_kind(leaf.dtype) is DTypeKind.FLOAT:
+        # Floating-point comparisons can flush subnormals to zero on accelerators.
+        negative_zero = jnp.asarray(1 << (staged.dtype.itemsize * 8 - 1), dtype=staged.dtype)
+        staged = jnp.where(staged == negative_zero, 0, staged)
+    return _row_pack(staged, mode, batch_len)
 
 
 def batched_tree_to_uint32_rows(value: Any, batch_len: int) -> jnp.ndarray:
