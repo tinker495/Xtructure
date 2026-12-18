@@ -278,11 +278,12 @@ Operations in this section follow standard `numpy` / `jax.numpy` metaphors and s
 
 ## Xtructure Accelerator Extensions
 
-Operations in this section have no direct `numpy` or `jax.numpy` counterpart. They expose static-shape, accelerator-friendly primitives over both `Xtructurable` dataclasses and standard JAX arrays.
+Operations in this section have no direct `numpy` or `jax.numpy` counterpart. They expose static-shape, accelerator-friendly primitives over `Xtructurable` dataclasses, standard JAX arrays, and arbitrary multi-payload PyTrees (treating `Xtructurable` instances as atomic leaves and passing `None` leaves through unchanged).
 
 ### **`xnp.where_no_broadcast(condition, x, y)`**
 *   Strict variant of `where` (no direct `numpy`/`jax.numpy` counterpart) that forbids implicit shape broadcasting and implicit dtype promotion.
-*   `condition`, `x`, and `y` must share identical dataclass structures and per-field shapes; raises `ValueError` otherwise.
+*   `x` and `y` must share identical PyTree structures, matching dataclass types, matching `None` positions, and exact per-leaf shapes and dtypes (`ArrayLike`, `Xtructurable`, or mixed nested PyTrees).
+*   `condition` may be a single boolean array matching every leaf shape or a matching-structure `condition` PyTree (allowing heterogeneous-shape masks per leaf without broadcasting); raises `TypeError` on structure mismatch or `ValueError` on shape/dtype mismatch.
 
 ### **`xnp.unique_mask(val, key=None, filled=None, key_fn=None, batch_len=None, return_index=False, return_inverse=False)`**
 *   Xtructure extension (unlike `jnp.unique`, returns a fixed-shape boolean mask with optional priority tie-breaking so batches deduplicate cleanly inside `jax.jit`).
@@ -299,11 +300,12 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 
 ### **`xnp.update_on_condition(dataclass_instance, indices, condition, values_to_set, *, unique_indices=False)`**
 *   Xtructure extension (unlike raw `arr.at[indices].set(...)`, masks writes by `condition` and guarantees deterministic "first True wins" resolution on colliding indices).
+*   Resolves the winning indices once per call across every field/leaf of an `Xtructurable`, array, or multi-payload PyTree sharing leading batch shape along `indices` (instead of recomputing duplicate resolution per leaf).
 *   **Input**:
-    *   `dataclass_instance`: The dataclass or array instance to update.
+    *   `dataclass_instance`: Dataclass, array, or mixed PyTree payload (with optional `None` passthrough leaves) whose non-`None` leaves share the leading batch dimensions indexed by `indices`.
     *   `indices`: Indices where updates should be applied (1D array or tuple for advanced indexing).
     *   `condition`: Boolean array indicating which updates should be applied.
-    *   `values_to_set`: Values to set when `condition` is `True` (compatible dataclass or scalar/array).
+    *   `values_to_set`: Values to set when `condition` is `True` (a matching-structure PyTree of compatible dataclasses/arrays/scalars/`None`, or a single scalar/array broadcast to every non-`None` leaf).
     *   `unique_indices`: Optional caller promise that active indices are unique, enabling a single masked scatter.
 
 ### **`xnp.compact(data, mask, *, size=None, fill_value=None)`**
@@ -316,20 +318,20 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 *   Runs a single `jax.lax.sort` pass to obtain `(sorted_keys, perm)` directly without re-gathering keys (with negative `axis` normalized against batch `ndim`), then gathers every leaf once.
 
 ### **`xnp.topk(keys, data, k, *, axis=-1, largest=True)`**
-*   Xtructure extension (generalizes `jax.lax.top_k` across multi-leaf `Xtructurable` dataclasses and trailing array axes).
-*   Extracts top-`k` indices once along the batch `axis` (handling `largest=False` via overflow-free `DTypeKind` order reversal on `int`/`uint`/`bool`/`float`) and gathers exact values from `keys` and `data`.
+*   Xtructure extension (generalizes `jax.lax.top_k` across multi-leaf `Xtructurable` dataclasses, arrays, and multi-payload PyTrees).
+*   Extracts top-`k` indices once along the batch `axis` (handling `largest=False` via overflow-free `DTypeKind` order reversal on `int`/`uint`/`bool`/`float`) and gathers exact values from `keys` and every leaf of `data`.
 
 ### **`xnp.segment_sum` / `xnp.segment_min` / `xnp.segment_max(data, segment_ids, num_segments, ...)`**
 *   Xtructure extension (built on `jax.ops.segment_sum`, `jax.ops.segment_min`, and `jax.ops.segment_max`; no direct `numpy` counterpart).
-*   Applies segmented reductions leaf-wise across an `Xtructurable` dataclass or directly to an array, dropping out-of-bounds sentinel `segment_ids` (`< 0` or `>= num_segments`) and filling empty segments with each op's standard identity.
+*   Validates `segment_ids` once and applies segmented reductions leaf-wise across an `Xtructurable` dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel `segment_ids` (`< 0` or `>= num_segments`) and filling empty segments with each op's standard identity.
 
 ### **`xnp.segmented_scan(data, segment_ids, fn, *, reverse=False)`**
 *   Xtructure extension (built on `jax.lax.associative_scan`; no direct `numpy` counterpart).
-*   Runs an `O(log N)` parallel prefix scan using a Blelloch head-flag associative wrapper so `fn` resets at segment boundaries without cross-segment bleed, supporting both `reverse=False` and `reverse=True`.
+*   Validates 1D batch alignment across every leaf and runs an `O(log N)` parallel prefix scan using a Blelloch head-flag associative wrapper over `Xtructurable`, array, or mixed PyTree payloads so `fn` resets at segment boundaries without cross-segment bleed, supporting both `reverse=False` and `reverse=True`.
 
 ### **`xnp.segmented_sort(keys, data, segment_ids, *, descending=False, stable=True)`**
 *   Xtructure extension (built on 2-key `jax.lax.sort`; no direct `numpy` counterpart).
-*   Computes one lexicographic `(segment_ids, keys)` permutation along axis 0 and gathers all `data` leaves once, keeping segments strictly separated and supporting overflow-safe descending keys.
+*   Computes one lexicographic `(segment_ids, keys)` permutation along axis 0 and gathers all `data` leaves (across an `Xtructurable`, array, or multi-payload PyTree) once, keeping segments strictly separated and supporting overflow-safe descending keys.
 
 ## Import Options
 

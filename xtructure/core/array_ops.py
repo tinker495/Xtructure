@@ -11,6 +11,86 @@ from jax.typing import ArrayLike
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
 
 
+def _resolve_update_indices(
+    batch_shape: tuple[int, ...],
+    indices: Union[ArrayLike, tuple[ArrayLike, ...]],
+    condition: ArrayLike,
+    *,
+    unique_indices: bool = False,
+) -> jax.Array | None:
+    """Resolve first-True-wins scatter indices once for a shared ``batch_shape``."""
+    if isinstance(indices, tuple):
+        if not indices:
+            raise ValueError("`indices` tuple must be non-empty.")
+        flat_batch_size = int(np.prod(batch_shape))
+        raveled_indices = jnp.ravel_multi_index(indices, batch_shape, mode="clip")
+    else:
+        flat_batch_size = batch_shape[0]
+        raveled_indices = jnp.asarray(indices)
+
+    condition_arr = jnp.asarray(condition, dtype=jnp.bool_)
+    num_updates = condition_arr.size
+    if num_updates == 0:
+        return None
+
+    indices_array = jnp.reshape(raveled_indices, (num_updates,))
+    index_dtype = indices_array.dtype
+    invalid_index = jnp.array(flat_batch_size, dtype=index_dtype)
+    sentinel_value = jnp.array(num_updates, dtype=index_dtype)
+    if index_dtype == jnp.uint64:
+        # JAX can narrow scatter indices for small tables. Drop wide invalid
+        # keys before their low bits can alias a writable row.
+        indices_array = jnp.minimum(indices_array, invalid_index)
+
+    invalid_fill = jnp.full_like(indices_array, invalid_index)
+    keys = _where_no_broadcast(condition_arr, indices_array, invalid_fill)
+    if unique_indices:
+        return keys
+    if jnp.issubdtype(index_dtype, jnp.unsignedinteger) and flat_batch_size >= 4 * num_updates:
+        # A stable key/lane sort uses batch-sized storage. Keep the dense
+        # scatter-min path when its destination map is smaller than the sort buffers.
+        lanes = jnp.argsort(keys, stable=True)
+        sorted_keys = keys[lanes]
+        first = jnp.concatenate(
+            (jnp.ones((1,), dtype=jnp.bool_), sorted_keys[1:] != sorted_keys[:-1])
+        )
+        first_in_batch = jnp.zeros_like(condition_arr).at[lanes].set(first)
+        return _where_no_broadcast(condition_arr & first_in_batch, indices_array, invalid_fill)
+
+    update_order = jnp.arange(num_updates, dtype=index_dtype)
+    true_positions = _where_no_broadcast(
+        condition_arr, update_order, jnp.full_like(update_order, sentinel_value)
+    )
+    first_true_pos = jnp.full((flat_batch_size + 1,), sentinel_value, dtype=index_dtype)
+    first_true_pos = first_true_pos.at[keys].min(true_positions, mode="drop")
+    first_true_for_updates = jnp.take(first_true_pos, indices_array, mode="clip")
+    apply_mask = condition_arr & (first_true_for_updates == update_order)
+    return _where_no_broadcast(apply_mask, indices_array, invalid_fill)
+
+
+def _apply_resolved_update(
+    original_array: jax.Array,
+    safe_indices: jax.Array | None,
+    batch_rank: int,
+    values_to_set: Any,
+) -> jax.Array:
+    """Apply precomputed ``safe_indices`` from ``_resolve_update_indices`` to ``original_array``."""
+    if safe_indices is None:
+        return original_array
+    value_array = jnp.asarray(values_to_set, dtype=original_array.dtype)
+    if batch_rank > 1:
+        batch_shape = original_array.shape[:batch_rank]
+        item_shape = original_array.shape[batch_rank:]
+        flat_batch_size = int(np.prod(batch_shape))
+        reshaped_array = original_array.reshape((flat_batch_size, *item_shape))
+        return (
+            reshaped_array.at[safe_indices]
+            .set(value_array, mode="drop")
+            .reshape(original_array.shape)
+        )
+    return original_array.at[safe_indices].set(value_array, mode="drop")
+
+
 def _update_array_on_condition(
     original_array: jnp.ndarray,
     indices: Union[jnp.ndarray, tuple[jnp.ndarray, ...]],
@@ -30,73 +110,20 @@ def _update_array_on_condition(
     the first-true-wins resolution. Sparse unsigned row updates elect the first
     active writer in batch-sized storage.
     """
-    # For advanced indexing, reshape the array to flatten the batch dimensions
-    # and compute on the flattened version, then reshape back.
-    if isinstance(indices, tuple) and hasattr(original_array, "shape"):
-        batch_rank = len(indices)
-        batch_shape = original_array.shape[:batch_rank]
-        item_shape = original_array.shape[batch_rank:]
-
-        flat_batch_size = np.prod(batch_shape).item()
-        reshaped_array = original_array.reshape((flat_batch_size, *item_shape))
-
-        raveled_indices = jnp.ravel_multi_index(indices, batch_shape, mode="clip")
-
-        result = _update_array_on_condition(
-            reshaped_array,
-            raveled_indices,
-            condition,
-            values_to_set,
-            unique_indices=unique_indices,
+    batch_rank = len(indices) if isinstance(indices, tuple) else 1
+    if batch_rank == 0:
+        raise ValueError("`indices` tuple must be non-empty.")
+    if original_array.ndim < batch_rank:
+        raise ValueError(
+            f"`original_array` ndim {original_array.ndim} must be at least batch rank {batch_rank}."
         )
-        return result.reshape(original_array.shape)
-
-    condition = jnp.asarray(condition, dtype=jnp.bool_)
-    num_updates = condition.size
-    if num_updates == 0:
-        return original_array
-
-    indices_array = jnp.asarray(indices)
-    indices_array = jnp.reshape(indices_array, (num_updates,))
-    index_dtype = indices_array.dtype
-    invalid_index = jnp.array(original_array.shape[0], dtype=index_dtype)
-    sentinel_value = jnp.array(num_updates, dtype=index_dtype)
-    if index_dtype == jnp.uint64:
-        # JAX can narrow scatter indices for small tables. Drop wide invalid
-        # keys before their low bits can alias a writable row.
-        indices_array = jnp.minimum(indices_array, invalid_index)
-
-    invalid_fill = jnp.full_like(indices_array, invalid_index)
-    keys = _where_no_broadcast(condition, indices_array, invalid_fill)
-    if unique_indices:
-        safe_indices = keys
-    elif (
-        jnp.issubdtype(index_dtype, jnp.unsignedinteger)
-        and original_array.shape[0] >= 4 * num_updates
-    ):
-        # A stable key/lane sort uses batch-sized storage. Keep the dense
-        # scatter-min path when its destination map is smaller than the sort buffers.
-        lanes = jnp.argsort(keys, stable=True)
-        sorted_keys = keys[lanes]
-        first = jnp.concatenate(
-            (jnp.ones((1,), dtype=jnp.bool_), sorted_keys[1:] != sorted_keys[:-1])
-        )
-        first_in_batch = jnp.zeros_like(condition).at[lanes].set(first)
-        safe_indices = _where_no_broadcast(condition & first_in_batch, indices_array, invalid_fill)
-    else:
-        update_order = jnp.arange(num_updates, dtype=index_dtype)
-        true_positions = _where_no_broadcast(
-            condition, update_order, jnp.full_like(update_order, sentinel_value)
-        )
-        first_true_pos = jnp.full((original_array.shape[0] + 1,), sentinel_value, dtype=index_dtype)
-        first_true_pos = first_true_pos.at[keys].min(true_positions, mode="drop")
-        first_true_for_updates = jnp.take(first_true_pos, indices_array, mode="clip")
-        apply_mask = condition & (first_true_for_updates == update_order)
-        safe_indices = _where_no_broadcast(apply_mask, indices_array, invalid_fill)
-
-    value_array = jnp.asarray(values_to_set, dtype=original_array.dtype)
-
-    return original_array.at[safe_indices].set(value_array, mode="drop")
+    safe_indices = _resolve_update_indices(
+        original_array.shape[:batch_rank],
+        indices,
+        condition,
+        unique_indices=unique_indices,
+    )
+    return _apply_resolved_update(original_array, safe_indices, batch_rank, values_to_set)
 
 
 def _where_no_broadcast(
@@ -181,34 +208,6 @@ def _compact_array_with_dst(
     return out
 
 
-def _compact_array(
-    data: ArrayLike,
-    mask: ArrayLike,
-    *,
-    size: int | None = None,
-    fill_value: Any = None,
-) -> tuple[jax.Array, jax.Array]:
-    """Compact elements of ``data`` where ``mask`` is True along axis 0."""
-    data_arr = jnp.asarray(data)
-    if data_arr.ndim < 1:
-        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
-    mask_arr = jnp.asarray(mask, dtype=jnp.bool_)
-    if mask_arr.ndim != 1:
-        raise ValueError(f"`mask` must be 1D, got shape {mask_arr.shape}.")
-    if data_arr.shape[0] != mask_arr.shape[0]:
-        raise ValueError(
-            f"`data` leading length {data_arr.shape[0]} must match `mask` length {mask_arr.shape[0]}."
-        )
-    if size is not None:
-        if isinstance(size, bool):
-            raise TypeError(f"`size` must be an integer or None, got {size!r}.")
-        out_size = operator.index(size)
-    else:
-        out_size = data_arr.shape[0]
-    dst, count = _compact_positions(mask_arr, out_size)
-    return _compact_array_with_dst(data_arr, dst, out_size, fill_value=fill_value), count
-
-
 def _sort_keys_with_perm(
     keys_arr: jax.Array,
     norm_axis: int,
@@ -267,68 +266,6 @@ def _topk_indices(
         indices = jnp.moveaxis(moved_indices, -1, norm_axis)
     top_keys = jnp.take_along_axis(keys_arr, indices, axis=norm_axis)
     return top_keys, indices
-
-
-def _sort_by_key_array(
-    keys: ArrayLike,
-    data: ArrayLike,
-    *,
-    axis: int = 0,
-    descending: bool = False,
-    stable: bool = True,
-) -> tuple[jax.Array, jax.Array]:
-    """Sort ``data`` along ``axis`` according to ``keys``."""
-    keys_arr = jnp.asarray(keys)
-    data_arr = jnp.asarray(data)
-    if keys_arr.ndim < 1:
-        raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
-    if data_arr.ndim < keys_arr.ndim or data_arr.shape[: keys_arr.ndim] != keys_arr.shape:
-        raise ValueError(
-            f"`data` leading shape {data_arr.shape[: keys_arr.ndim]} must match `keys` shape {keys_arr.shape}."
-        )
-    norm_axis = _normalize_axis(axis, keys_arr.ndim)
-    if keys_arr.shape[norm_axis] == 0:
-        return keys_arr, data_arr
-    sorted_keys, perm = _sort_keys_with_perm(
-        keys_arr, norm_axis, descending=descending, stable=stable
-    )
-    sorted_data = _gather_by_indices(data_arr, perm, norm_axis, keys_arr.ndim)
-    return sorted_keys, sorted_data
-
-
-def _topk_array(
-    keys: ArrayLike,
-    data: ArrayLike,
-    k: int,
-    *,
-    axis: int = -1,
-    largest: bool = True,
-) -> tuple[jax.Array, jax.Array]:
-    """Select the top ``k`` entries of ``(keys, data)`` along ``axis``."""
-    keys_arr = jnp.asarray(keys)
-    data_arr = jnp.asarray(data)
-    if keys_arr.ndim < 1:
-        raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
-    if data_arr.ndim < keys_arr.ndim or data_arr.shape[: keys_arr.ndim] != keys_arr.shape:
-        raise ValueError(
-            f"`data` leading shape {data_arr.shape[: keys_arr.ndim]} must match `keys` shape {keys_arr.shape}."
-        )
-    norm_axis = _normalize_axis(axis, keys_arr.ndim)
-    if isinstance(k, bool):
-        raise TypeError(f"`k` must be an integer, got {k!r}.")
-    k_int = operator.index(k)
-    if k_int < 0 or k_int > keys_arr.shape[norm_axis]:
-        raise ValueError(
-            f"`k`={k_int} must be in [0, {keys_arr.shape[norm_axis]}] along axis {axis}."
-        )
-    if k_int == 0:
-        empty_idx = jnp.zeros((0,), dtype=jnp.int32)
-        return jnp.take(keys_arr, empty_idx, axis=norm_axis), jnp.take(
-            data_arr, empty_idx, axis=norm_axis
-        )
-    top_keys, indices = _topk_indices(keys_arr, k_int, norm_axis, largest=largest)
-    top_data = _gather_by_indices(data_arr, indices, norm_axis, keys_arr.ndim)
-    return top_keys, top_data
 
 
 _SEGMENT_REDUCERS = {
@@ -443,25 +380,3 @@ def _segmented_sort_perm(
     _, _, perm = jax.lax.sort((seg, sort_keys, lanes), dimension=0, num_keys=2, is_stable=stable)
     sorted_keys = jnp.take(keys_arr, perm, axis=0)
     return sorted_keys, perm
-
-
-def _segmented_sort_array(
-    keys: ArrayLike,
-    data: ArrayLike,
-    segment_ids: ArrayLike,
-    *,
-    descending: bool = False,
-    stable: bool = True,
-) -> tuple[jax.Array, jax.Array]:
-    """Sort 1D ``keys`` and leading-axis ``data`` within each segment."""
-    data_arr = jnp.asarray(data)
-    if data_arr.ndim < 1:
-        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
-    sorted_keys, perm = _segmented_sort_perm(
-        keys, segment_ids, descending=descending, stable=stable
-    )
-    if data_arr.shape[0] != sorted_keys.shape[0]:
-        raise ValueError(
-            f"`data` leading length {data_arr.shape[0]} must match `keys` length {sorted_keys.shape[0]}."
-        )
-    return sorted_keys, jnp.take(data_arr, perm, axis=0)

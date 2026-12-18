@@ -303,3 +303,52 @@ def test_compact_pytree_payloads_and_fill_validation():
         xnp.compact((dc, arr), mask, fill_value=fill_single)
     with pytest.raises(ValueError):
         xnp.compact((), mask)
+
+
+def test_topk_pytree_payloads_and_validation():
+    # Author: tinker495. Verify xnp.topk selects top-k indices once across mixed PyTree
+    # payloads (dict/tuple mixing Xtructurable, arrays, and None leaves), handles
+    # 2D batch axes with axis=-1, largest=False, k=0, jax.jit, and rejects invalid trees.
+    dc = SimpleData(
+        id=jnp.array([10, 20, 30, 40, 50], dtype=jnp.uint32),
+        value=jnp.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=jnp.float32),
+    )
+    arr = jnp.arange(10, dtype=jnp.int32).reshape(5, 2)
+    keys = jnp.array([2.0, 5.0, 1.0, 4.0, 3.0], dtype=jnp.float32)
+
+    lowered_ir = (
+        jax.jit(lambda k, p: xnp.topk(k, p, 3, largest=True)).lower(keys, (dc, arr, None)).as_text()
+    )
+    assert lowered_ir.count("chlo.top_k") == 1
+
+    tk_hi, (tdc_hi, tarr_hi, topt_hi) = jax.jit(lambda k, p: xnp.topk(k, p, 3, largest=True))(
+        keys, (dc, arr, None)
+    )
+    assert jnp.array_equal(tk_hi, jnp.array([5.0, 4.0, 3.0], dtype=jnp.float32))
+    assert jnp.array_equal(tdc_hi.id, jnp.array([20, 40, 50], dtype=jnp.uint32))
+    assert jnp.array_equal(tarr_hi, jnp.array([[2, 3], [6, 7], [8, 9]], dtype=jnp.int32))
+    assert topt_hi is None
+
+    tk_lo, out_dict = xnp.topk(keys, {"dc": dc, "arr": arr, "opt": None}, 2, largest=False)
+    assert jnp.array_equal(tk_lo, jnp.array([1.0, 2.0], dtype=jnp.float32))
+    assert jnp.array_equal(out_dict["dc"].id, jnp.array([30, 10], dtype=jnp.uint32))
+    assert jnp.array_equal(out_dict["arr"], jnp.array([[4, 5], [0, 1]], dtype=jnp.int32))
+    assert out_dict["opt"] is None
+
+    keys_2d = jnp.array([[3.0, 1.0, 2.0], [10.0, 30.0, 20.0]], dtype=jnp.float32)
+    vec = VectorData.default((2, 3)).replace(
+        position=jnp.arange(18, dtype=jnp.float32).reshape(2, 3, 3),
+    )
+    arr_2d = jnp.arange(6, dtype=jnp.int32).reshape(2, 3)
+    tk2, (tvec2, tarr2) = xnp.topk(keys_2d, (vec, arr_2d), 2, axis=-1, largest=False)
+    assert jnp.array_equal(tk2, jnp.array([[1.0, 2.0], [10.0, 20.0]], dtype=jnp.float32))
+    assert jnp.array_equal(tvec2.position[0, :, 0], jnp.array([3.0, 6.0], dtype=jnp.float32))
+    assert jnp.array_equal(tarr2, jnp.array([[1, 2], [3, 5]], dtype=jnp.int32))
+
+    tk0, (tdc0, tarr0) = xnp.topk(keys, (dc, arr), 0, axis=0)
+    assert tk0.shape == (0,) and tdc0.shape == (0,) and tarr0.shape == (0, 2)
+
+    with pytest.raises(ValueError):
+        xnp.topk(keys, (), 1)
+    with pytest.raises(ValueError):
+        xnp.topk(keys, (dc, jnp.zeros((4, 2), dtype=jnp.int32)), 2)

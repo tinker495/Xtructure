@@ -7,13 +7,6 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
 
-from xtructure.core.array_ops import (
-    _segment_reduce_array,
-    _segmented_scan_tree,
-    _segmented_sort_array,
-    _topk_array,
-    _update_array_on_condition,
-)
 from xtructure.core.protocol import Xtructurable
 
 from .dataclass_ops import batch_ops as _dc_batch
@@ -576,11 +569,36 @@ def ones_like(
 # ---------------------------------------------------------------------------
 
 
+@overload
+def where_no_broadcast(
+    condition: ArrayLike | _XtructureT,
+    x: _XtructureT,
+    y: _XtructureT,
+) -> _XtructureT: ...
+
+
+@overload
+def where_no_broadcast(
+    condition: ArrayLike,
+    x: ArrayLike,
+    y: ArrayLike,
+) -> jax.Array: ...
+
+
+@overload
+def where_no_broadcast(
+    condition: Any,
+    x: _TreeT,
+    y: _TreeT,
+) -> _TreeT: ...
+
+
 def where_no_broadcast(condition: Any, x: Any, y: Any) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): strict ``where``.
 
     Unlike ``jnp.where``, this forbids implicit shape broadcasting and implicit
-    dtype promotion across ``condition``, ``x``, and ``y`` leaves.
+    dtype promotion across ``condition``, ``x``, and ``y`` leaves for
+    ``Xtructurable``, array, or matching PyTree payloads.
     """
     return _dc_logical.where_no_broadcast(condition, x, y)
 
@@ -633,38 +651,33 @@ def update_on_condition(
 ) -> jax.Array: ...
 
 
+@overload
 def update_on_condition(
-    dataclass_instance: _XtructureT | ArrayLike,
+    dataclass_instance: _TreeT,
+    indices: ArrayLike | tuple[ArrayLike, ...],
+    condition: ArrayLike,
+    values_to_set: Any,
+    *,
+    unique_indices: bool = False,
+) -> _TreeT: ...
+
+
+def update_on_condition(
+    dataclass_instance: Any,
     indices: Any,
     condition: Any,
     values_to_set: Any,
     *,
     unique_indices: bool = False,
-) -> _XtructureT | jax.Array:
+) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): first-True-wins scatter.
 
     Unlike raw ``arr.at[indices].set(...)``, this filters writes by ``condition``
-    and deterministically elects the first active writer when ``indices`` collide.
+    and deterministically elects the first active writer once when ``indices``
+    collide across an ``Xtructurable``, array, or multi-payload PyTree.
     """
-    if isinstance(dataclass_instance, Xtructurable):
-        if isinstance(values_to_set, Xtructurable):
-            if jax.tree_util.tree_structure(values_to_set) != jax.tree_util.tree_structure(
-                dataclass_instance
-            ):
-                raise TypeError(
-                    "values_to_set must have the same tree structure as dataclass_instance."
-                )
-        return _dc_logical.update_on_condition(
-            dataclass_instance,
-            indices,
-            condition,
-            values_to_set,
-            unique_indices=unique_indices,
-        )
-    if isinstance(values_to_set, Xtructurable):
-        raise TypeError("values_to_set must not be an xtructure dataclass when updating an array.")
-    return _update_array_on_condition(
-        jnp.asarray(dataclass_instance),
+    return _dc_logical.update_on_condition(
+        dataclass_instance,
         indices,
         condition,
         values_to_set,
@@ -791,23 +804,33 @@ def topk(
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
+@overload
 def topk(
     keys: ArrayLike,
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     k: int,
     *,
     axis: int = -1,
     largest: bool = True,
-) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, _TreeT]: ...
+
+
+def topk(
+    keys: ArrayLike,
+    data: Any,
+    k: int,
+    *,
+    axis: int = -1,
+    largest: bool = True,
+) -> tuple[jax.Array, Any]:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf top-k selection.
 
-    Extends ``jax.lax.top_k`` across multi-leaf ``Xtructurable`` payloads (or trailing
-    array axes) by extracting top-``k`` indices along the batch ``axis`` once,
-    supporting ``largest=False`` without signed/unsigned inversion overflow.
+    Extends ``jax.lax.top_k`` across multi-leaf ``Xtructurable`` dataclasses,
+    arrays, or arbitrary multi-payload PyTrees by extracting top-``k`` indices
+    along the batch ``axis`` once, supporting ``largest=False`` without
+    signed/unsigned inversion overflow.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_order.topk(keys, data, k, axis=axis, largest=largest)
-    return _topk_array(keys, data, k, axis=axis, largest=largest)
+    return _dc_order.topk(keys, data, k, axis=axis, largest=largest)
 
 
 @overload
@@ -832,29 +855,31 @@ def segment_sum(
 ) -> jax.Array: ...
 
 
+@overload
 def segment_sum(
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     segment_ids: ArrayLike,
     num_segments: int,
     *,
     indices_are_sorted: bool = False,
     bucket_size: int | None = None,
-) -> Xtructurable | jax.Array:
+) -> _TreeT: ...
+
+
+def segment_sum(
+    data: Any,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment sum.
 
     Delegates to ``jax.ops.segment_sum`` across every SoA leaf of an ``Xtructurable``
-    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_segment.segment_reduce(
-            "sum",
-            data,
-            segment_ids,
-            num_segments,
-            indices_are_sorted=indices_are_sorted,
-            bucket_size=bucket_size,
-        )
-    return _segment_reduce_array(
+    return _dc_segment.segment_reduce(
         "sum",
         data,
         segment_ids,
@@ -886,29 +911,31 @@ def segment_min(
 ) -> jax.Array: ...
 
 
+@overload
 def segment_min(
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     segment_ids: ArrayLike,
     num_segments: int,
     *,
     indices_are_sorted: bool = False,
     bucket_size: int | None = None,
-) -> Xtructurable | jax.Array:
+) -> _TreeT: ...
+
+
+def segment_min(
+    data: Any,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment min.
 
     Delegates to ``jax.ops.segment_min`` across every SoA leaf of an ``Xtructurable``
-    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_segment.segment_reduce(
-            "min",
-            data,
-            segment_ids,
-            num_segments,
-            indices_are_sorted=indices_are_sorted,
-            bucket_size=bucket_size,
-        )
-    return _segment_reduce_array(
+    return _dc_segment.segment_reduce(
         "min",
         data,
         segment_ids,
@@ -940,29 +967,31 @@ def segment_max(
 ) -> jax.Array: ...
 
 
+@overload
 def segment_max(
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     segment_ids: ArrayLike,
     num_segments: int,
     *,
     indices_are_sorted: bool = False,
     bucket_size: int | None = None,
-) -> Xtructurable | jax.Array:
+) -> _TreeT: ...
+
+
+def segment_max(
+    data: Any,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment max.
 
     Delegates to ``jax.ops.segment_max`` across every SoA leaf of an ``Xtructurable``
-    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_segment.segment_reduce(
-            "max",
-            data,
-            segment_ids,
-            num_segments,
-            indices_are_sorted=indices_are_sorted,
-            bucket_size=bucket_size,
-        )
-    return _segment_reduce_array(
+    return _dc_segment.segment_reduce(
         "max",
         data,
         segment_ids,
@@ -992,24 +1021,29 @@ def segmented_scan(
 ) -> jax.Array: ...
 
 
+@overload
 def segmented_scan(
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
+    segment_ids: ArrayLike,
+    fn: Callable[[_TreeT, _TreeT], _TreeT],
+    *,
+    reverse: bool = False,
+) -> _TreeT: ...
+
+
+def segmented_scan(
+    data: Any,
     segment_ids: ArrayLike,
     fn: Callable[[Any, Any], Any],
     *,
     reverse: bool = False,
-) -> Xtructurable | jax.Array:
+) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): O(log N) segmented scan.
 
     Wraps ``jax.lax.associative_scan`` with a Blelloch head-flag operator so ``fn``
-    resets cleanly at segment boundaries for both ``Xtructurable`` and array payloads.
+    resets cleanly at segment boundaries for ``Xtructurable``, array, or PyTree payloads.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_segment.segmented_scan(data, segment_ids, fn, reverse=reverse)
-    data_arr = jnp.asarray(data)
-    if data_arr.ndim < 1:
-        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
-    return _segmented_scan_tree(data_arr, data_arr.shape[0], segment_ids, fn, reverse=reverse)
+    return _dc_segment.segmented_scan(data, segment_ids, fn, reverse=reverse)
 
 
 @overload
@@ -1034,24 +1068,32 @@ def segmented_sort(
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
+@overload
 def segmented_sort(
     keys: ArrayLike,
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     segment_ids: ArrayLike,
     *,
     descending: bool = False,
     stable: bool = True,
-) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, _TreeT]: ...
+
+
+def segmented_sort(
+    keys: ArrayLike,
+    data: Any,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, Any]:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): in-segment sort.
 
-    Uses two-key ``jax.lax.sort`` on ``(segment_ids, keys)`` to sort payloads inside
-    each segment without mixing elements across segment boundaries.
+    Uses two-key ``jax.lax.sort`` on ``(segment_ids, keys)`` to sort ``Xtructurable``,
+    array, or multi-payload PyTree leaves once within each segment without mixing
+    elements across segment boundaries.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_segment.segmented_sort(
-            keys, data, segment_ids, descending=descending, stable=stable
-        )
-    return _segmented_sort_array(keys, data, segment_ids, descending=descending, stable=stable)
+    return _dc_segment.segmented_sort(keys, data, segment_ids, descending=descending, stable=stable)
 
 
 __all__ = [
