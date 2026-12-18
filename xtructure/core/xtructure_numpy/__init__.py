@@ -7,12 +7,18 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
 
-from xtructure.core.array_ops import _update_array_on_condition
+from xtructure.core.array_ops import (
+    _compact_array,
+    _sort_by_key_array,
+    _topk_array,
+    _update_array_on_condition,
+)
 from xtructure.core.protocol import Xtructurable
 
 from .dataclass_ops import batch_ops as _dc_batch
 from .dataclass_ops import fill_ops as _dc_fill
 from .dataclass_ops import logical_ops as _dc_logical
+from .dataclass_ops import order_ops as _dc_order
 from .dataclass_ops import shape_ops as _dc_shape
 from .dataclass_ops import unique_ops as _dc_unique
 
@@ -76,6 +82,11 @@ def _like_kwargs(
         {"dtype": dtype, "shape": shape, "device": device},
         out_sharding,
     )
+
+
+# ---------------------------------------------------------------------------
+# NumPy / jax.numpy mirrors
+# ---------------------------------------------------------------------------
 
 
 def concat(arrays, /, *, axis: int | None = 0):
@@ -289,10 +300,6 @@ def where(
     return jnp.where(condition, x, y)
 
 
-def where_no_broadcast(condition: Any, x: Any, y: Any) -> Any:
-    return _dc_logical.where_no_broadcast(condition, x, y)
-
-
 @overload
 def take(
     a: _XtructureT,
@@ -423,82 +430,6 @@ def swapaxes(a, axis1: int, axis2: int):
     if isinstance(a, Xtructurable):
         return a.swapaxes(axis1, axis2)
     return jnp.swapaxes(a, axis1, axis2)
-
-
-def unique_mask(
-    val: Any,
-    key: Any | None = None,
-    filled: Any | None = None,
-    key_fn: Any | None = None,
-    batch_len: int | None = None,
-    return_index: bool = False,
-    return_inverse: bool = False,
-) -> Any:
-    return _dc_unique.unique_mask(
-        val,
-        key=key,
-        filled=filled,
-        key_fn=key_fn,
-        batch_len=batch_len,
-        return_index=return_index,
-        return_inverse=return_inverse,
-    )
-
-
-@overload
-def update_on_condition(
-    dataclass_instance: _XtructureT,
-    indices: ArrayLike | tuple[ArrayLike, ...],
-    condition: ArrayLike,
-    values_to_set: _XtructureT | Any,
-    *,
-    unique_indices: bool = False,
-) -> _XtructureT: ...
-
-
-@overload
-def update_on_condition(
-    dataclass_instance: ArrayLike,
-    indices: ArrayLike | tuple[ArrayLike, ...],
-    condition: ArrayLike,
-    values_to_set: ArrayLike | Any,
-    *,
-    unique_indices: bool = False,
-) -> jax.Array: ...
-
-
-def update_on_condition(
-    dataclass_instance: _XtructureT | ArrayLike,
-    indices: Any,
-    condition: Any,
-    values_to_set: Any,
-    *,
-    unique_indices: bool = False,
-) -> _XtructureT | jax.Array:
-    if isinstance(dataclass_instance, Xtructurable):
-        if isinstance(values_to_set, Xtructurable):
-            if jax.tree_util.tree_structure(values_to_set) != jax.tree_util.tree_structure(
-                dataclass_instance
-            ):
-                raise TypeError(
-                    "values_to_set must have the same tree structure as dataclass_instance."
-                )
-        return _dc_logical.update_on_condition(
-            dataclass_instance,
-            indices,
-            condition,
-            values_to_set,
-            unique_indices=unique_indices,
-        )
-    if isinstance(values_to_set, Xtructurable):
-        raise TypeError("values_to_set must not be an xtructure dataclass when updating an array.")
-    return _update_array_on_condition(
-        jnp.asarray(dataclass_instance),
-        indices,
-        condition,
-        values_to_set,
-        unique_indices=unique_indices,
-    )
 
 
 @overload
@@ -637,7 +568,229 @@ def ones_like(
     )
 
 
+# ---------------------------------------------------------------------------
+# Xtructure extensions (no direct numpy / jax.numpy counterpart)
+# ---------------------------------------------------------------------------
+
+
+def where_no_broadcast(condition: Any, x: Any, y: Any) -> Any:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): strict ``where``.
+
+    Unlike ``jnp.where``, this forbids implicit shape broadcasting and implicit
+    dtype promotion across ``condition``, ``x``, and ``y`` leaves.
+    """
+    return _dc_logical.where_no_broadcast(condition, x, y)
+
+
+def unique_mask(
+    val: Any,
+    key: Any | None = None,
+    filled: Any | None = None,
+    key_fn: Any | None = None,
+    batch_len: int | None = None,
+    return_index: bool = False,
+    return_inverse: bool = False,
+) -> Any:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): priority-aware dedup mask.
+
+    Unlike ``jnp.unique``, this returns a fixed-shape boolean mask selecting one
+    representative per unique item (with optional ``key`` cost tie-breaking and
+    ``filled`` masking) so callers can deduplicate batches inside ``jax.jit``.
+    """
+    return _dc_unique.unique_mask(
+        val,
+        key=key,
+        filled=filled,
+        key_fn=key_fn,
+        batch_len=batch_len,
+        return_index=return_index,
+        return_inverse=return_inverse,
+    )
+
+
+@overload
+def update_on_condition(
+    dataclass_instance: _XtructureT,
+    indices: ArrayLike | tuple[ArrayLike, ...],
+    condition: ArrayLike,
+    values_to_set: _XtructureT | Any,
+    *,
+    unique_indices: bool = False,
+) -> _XtructureT: ...
+
+
+@overload
+def update_on_condition(
+    dataclass_instance: ArrayLike,
+    indices: ArrayLike | tuple[ArrayLike, ...],
+    condition: ArrayLike,
+    values_to_set: ArrayLike | Any,
+    *,
+    unique_indices: bool = False,
+) -> jax.Array: ...
+
+
+def update_on_condition(
+    dataclass_instance: _XtructureT | ArrayLike,
+    indices: Any,
+    condition: Any,
+    values_to_set: Any,
+    *,
+    unique_indices: bool = False,
+) -> _XtructureT | jax.Array:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): first-True-wins scatter.
+
+    Unlike raw ``arr.at[indices].set(...)``, this filters writes by ``condition``
+    and deterministically elects the first active writer when ``indices`` collide.
+    """
+    if isinstance(dataclass_instance, Xtructurable):
+        if isinstance(values_to_set, Xtructurable):
+            if jax.tree_util.tree_structure(values_to_set) != jax.tree_util.tree_structure(
+                dataclass_instance
+            ):
+                raise TypeError(
+                    "values_to_set must have the same tree structure as dataclass_instance."
+                )
+        return _dc_logical.update_on_condition(
+            dataclass_instance,
+            indices,
+            condition,
+            values_to_set,
+            unique_indices=unique_indices,
+        )
+    if isinstance(values_to_set, Xtructurable):
+        raise TypeError("values_to_set must not be an xtructure dataclass when updating an array.")
+    return _update_array_on_condition(
+        jnp.asarray(dataclass_instance),
+        indices,
+        condition,
+        values_to_set,
+        unique_indices=unique_indices,
+    )
+
+
+@overload
+def compact(
+    data: _XtructureT,
+    mask: ArrayLike,
+    *,
+    size: int | None = None,
+    fill_value: _XtructureT | None = None,
+) -> tuple[_XtructureT, jax.Array]: ...
+
+
+@overload
+def compact(
+    data: ArrayLike,
+    mask: ArrayLike,
+    *,
+    size: int | None = None,
+    fill_value: ArrayLike | None = None,
+) -> tuple[jax.Array, jax.Array]: ...
+
+
+def compact(
+    data: Xtructurable | ArrayLike,
+    mask: ArrayLike,
+    *,
+    size: int | None = None,
+    fill_value: Any = None,
+) -> tuple[Xtructurable, jax.Array] | tuple[jax.Array, jax.Array]:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): static stream compaction.
+
+    Unlike ``np.compress`` or boolean indexing, this returns ``(compacted, count)``
+    with a static output length (``N`` or ``size``) padded at the tail so it runs
+    inside ``jax.jit`` while preserving active element order.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_order.compact(data, mask, size=size, fill_value=fill_value)
+    return _compact_array(data, mask, size=size, fill_value=fill_value)
+
+
+@overload
+def sort_by_key(
+    keys: ArrayLike,
+    data: _XtructureT,
+    *,
+    axis: int = 0,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, _XtructureT]: ...
+
+
+@overload
+def sort_by_key(
+    keys: ArrayLike,
+    data: ArrayLike,
+    *,
+    axis: int = 0,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, jax.Array]: ...
+
+
+def sort_by_key(
+    keys: ArrayLike,
+    data: Xtructurable | ArrayLike,
+    *,
+    axis: int = 0,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf key-value sort.
+
+    Extends ``jax.lax.sort_key_val`` across multi-leaf ``Xtructurable`` payloads
+    (or trailing payload axes of an array) by computing one permutation of ``keys``
+    along the batch ``axis`` and applying it uniformly across every leaf.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_order.sort_by_key(keys, data, axis=axis, descending=descending, stable=stable)
+    return _sort_by_key_array(keys, data, axis=axis, descending=descending, stable=stable)
+
+
+@overload
+def topk(
+    keys: ArrayLike,
+    data: _XtructureT,
+    k: int,
+    *,
+    axis: int = -1,
+    largest: bool = True,
+) -> tuple[jax.Array, _XtructureT]: ...
+
+
+@overload
+def topk(
+    keys: ArrayLike,
+    data: ArrayLike,
+    k: int,
+    *,
+    axis: int = -1,
+    largest: bool = True,
+) -> tuple[jax.Array, jax.Array]: ...
+
+
+def topk(
+    keys: ArrayLike,
+    data: Xtructurable | ArrayLike,
+    k: int,
+    *,
+    axis: int = -1,
+    largest: bool = True,
+) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf top-k selection.
+
+    Extends ``jax.lax.top_k`` across multi-leaf ``Xtructurable`` payloads (or trailing
+    array axes) by extracting top-``k`` indices along the batch ``axis`` once,
+    supporting ``largest=False`` without signed/unsigned inversion overflow.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_order.topk(keys, data, k, axis=axis, largest=largest)
+    return _topk_array(keys, data, k, axis=axis, largest=largest)
+
+
 __all__ = [
+    # NumPy / jax.numpy mirrors
     "concat",
     "concatenate",
     "pad",
@@ -646,14 +799,11 @@ __all__ = [
     "ravel",
     "flatten",
     "where",
-    "where_no_broadcast",
     "take",
     "take_along_axis",
     "tile",
     "transpose",
     "swapaxes",
-    "unique_mask",
-    "update_on_condition",
     "expand_dims",
     "squeeze",
     "repeat",
@@ -661,4 +811,11 @@ __all__ = [
     "zeros_like",
     "ones_like",
     "full_like",
+    # Xtructure extensions (no direct numpy / jax.numpy counterpart)
+    "where_no_broadcast",
+    "unique_mask",
+    "update_on_condition",
+    "compact",
+    "sort_by_key",
+    "topk",
 ]

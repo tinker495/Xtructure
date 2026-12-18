@@ -15,11 +15,13 @@ from xtructure import numpy as xnp
 # Or the traditional way:
 from xtructure import xtructure_numpy as xnp
 
-# Available functions in xnp:
-# concat, concatenate (same function), pad, stack, reshape, flatten,
-# where, where_no_broadcast, unique_mask, take, take_along_axis, update_on_condition,
-# tile, transpose, swapaxes, expand_dims, squeeze, repeat, split,
-# zeros_like, ones_like, full_like
+# NumPy / jax.numpy mirrors:
+#   concat, concatenate (same function), pad, stack, reshape, ravel, flatten,
+#   where, take, take_along_axis, tile, transpose, swapaxes,
+#   expand_dims, squeeze, repeat, split, zeros_like, ones_like, full_like
+# Xtructure extensions (no direct numpy / jax.numpy counterpart):
+#   where_no_broadcast, unique_mask, update_on_condition,
+#   compact, sort_by_key, topk
 
 
 # Define example data structures
@@ -116,7 +118,9 @@ squeezed = xnp.squeeze(expanded)  # (2, 3)
 splits = xnp.split(batched_data, 2)  # list of 2 dataclasses each with shape (3,)
 ```
 
-## Key `xnp` Operations
+## NumPy / jax.numpy Mirrors
+
+Operations in this section follow standard `numpy` / `jax.numpy` metaphors and semantics, adapted to operate field-wise over `Xtructurable` dataclasses.
 
 ### **`xnp.concatenate(dataclasses, axis=0)` / `xnp.concat(dataclasses, axis=0)`**
 *   Concatenates a list of dataclasses along the specified axis (`concatenate` and `concat` are aliases).
@@ -169,27 +173,6 @@ splits = xnp.split(batched_data, 2)  # list of 2 dataclasses each with shape (3,
     *   If `y` is a dataclass: applies `jnp.where` field-wise between `x` and `y`.
     *   If `y` is a scalar: applies `jnp.where` between each field of `x` and the scalar `y`.
 
-### **`xnp.unique_mask(val, key=None, filled=None, key_fn=None, batch_len=None, return_index=False, return_inverse=False)`**
-*   Creates a boolean mask identifying unique elements in a batched Xtructurable, keeping only the entry with minimum cost for each unique state.
-*   **Input**: A batched `Xtructurable` (or any pytree accepted by `jax.vmap(key_fn)`).
-*   **Parameters**:
-    *   `key`: Optional cost/priority array for tie-breaking. Lower costs are preferred. If `None`, returns first occurrence.
-    *   `filled`: Optional boolean array marking valid entries. If provided, only filled entries can be selected.
-    *   `key_fn`: Optional callable that produces hashable keys for uniqueness (vectorized via `jax.vmap`). Defaults to `lambda x: x.uint32ed`.
-    *   `batch_len`: Optional explicit batch length. If `None`, inferred from `val.shape[0]`.
-    *   `return_index`: If `True`, also return indices of unique elements.
-    *   `return_inverse`: If `True`, also return inverse indices for reconstructing original array.
-*   **Output**: Boolean mask array where `True` indicates the single, cheapest unique value to keep. If `return_index` or `return_inverse` is `True`, returns a tuple.
-*   **Behavior**:
-    *   Uses `key_fn(val[i])` to compute per-item keys, then groups with `jnp.unique(axis=0)`.
-    *   Without `key`: Returns mask for first occurrence of each unique element (and applies `filled` if provided).
-    *   With `key`:
-        *   Groups elements by hash using `jnp.unique` with JIT-compatible sizing.
-        *   Finds minimum cost per group using segmented operations.
-        *   Uses index-based tie-breaking for equal costs (lower index wins).
-        *   Excludes entries with infinite cost (padding/invalid entries), and respects `filled` if provided.
-*   **Error**: Raises `ValueError` if `key_fn` fails or key length doesn't match batch_len.
-
 ### **`xnp.take(dataclass_instance, indices, axis=0)`**
 *   Takes elements from a dataclass along the specified axis, similar to `jnp.take`.
 *   **Input**:
@@ -223,22 +206,6 @@ splits = xnp.split(batched_data, 2)  # list of 2 dataclasses each with shape (3,
     *   Applies `jnp.tile` to each field of the dataclass.
     *   If `reps` is an integer, it is treated as a 1-tuple.
     *   Similar to `jnp.tile` but preserves the dataclass structure.
-
-### **`xnp.update_on_condition(dataclass_instance, indices, condition, values_to_set)`**
-*   Updates values in a dataclass based on a condition, ensuring "first True wins" for duplicate indices.
-*   **Input**:
-    *   `dataclass_instance`: The dataclass instance to update.
-    *   `indices`: Indices where updates should be applied (1D array or tuple for advanced indexing).
-    *   `condition`: Boolean array indicating which updates should be applied.
-    *   `values_to_set`: Values to set when condition is True. Can be a dataclass instance (compatible with dataclass_instance) or a scalar value.
-*   **Output**: A new dataclass instance with updated values.
-*   **Behavior**:
-    *   Only sets values where `condition` is `True`.
-    *   For duplicate indices: "first True wins" - uses the first update in the sequence.
-    *   Advanced indexing support: handles tuple indices by flattening/reshaping internally.
-    *   Automatically detects if `values_to_set` is a dataclass or scalar.
-    *   If `values_to_set` is a dataclass: applies update field-wise between dataclasses.
-    *   If `values_to_set` is a scalar: applies the scalar value to all fields.
 
 ### **`xnp.reshape(dataclass, new_shape)`**
 *   Wrapper for the dataclass `reshape` method.
@@ -307,6 +274,49 @@ splits = xnp.split(batched_data, 2)  # list of 2 dataclasses each with shape (3,
     *   `dataclass_instance`: The prototype dataclass instance.
     *   `fill_value` (for full_like): The value to fill with.
 *   **Output**: New initialized dataclass instance.
+
+## Xtructure Accelerator Extensions
+
+Operations in this section have no direct `numpy` or `jax.numpy` counterpart. They expose static-shape, accelerator-friendly primitives over both `Xtructurable` dataclasses and standard JAX arrays.
+
+### **`xnp.where_no_broadcast(condition, x, y)`**
+*   Strict variant of `where` (no direct `numpy`/`jax.numpy` counterpart) that forbids implicit shape broadcasting and implicit dtype promotion.
+*   `condition`, `x`, and `y` must share identical dataclass structures and per-field shapes; raises `ValueError` otherwise.
+
+### **`xnp.unique_mask(val, key=None, filled=None, key_fn=None, batch_len=None, return_index=False, return_inverse=False)`**
+*   Xtructure extension (unlike `jnp.unique`, returns a fixed-shape boolean mask with optional priority tie-breaking so batches deduplicate cleanly inside `jax.jit`).
+*   **Input**: A batched `Xtructurable` (or any pytree accepted by `jax.vmap(key_fn)`).
+*   **Parameters**:
+    *   `key`: Optional cost/priority array for tie-breaking. Lower costs are preferred. If `None`, returns first occurrence.
+    *   `filled`: Optional boolean array marking valid entries. If provided, only filled entries can be selected.
+    *   `key_fn`: Optional callable that produces hashable keys for uniqueness (vectorized via `jax.vmap`). Defaults to `lambda x: x.uint32ed`.
+    *   `batch_len`: Optional explicit batch length. If `None`, inferred from `val.shape[0]`.
+    *   `return_index`: If `True`, also return indices of unique elements.
+    *   `return_inverse`: If `True`, also return inverse indices for reconstructing original array.
+*   **Output**: Boolean mask array where `True` indicates the single, cheapest unique value to keep. If `return_index` or `return_inverse` is `True`, returns a tuple.
+*   **Error**: Raises `ValueError` if `key_fn` fails or key length doesn't match `batch_len`.
+
+### **`xnp.update_on_condition(dataclass_instance, indices, condition, values_to_set, *, unique_indices=False)`**
+*   Xtructure extension (unlike raw `arr.at[indices].set(...)`, masks writes by `condition` and guarantees deterministic "first True wins" resolution on colliding indices).
+*   **Input**:
+    *   `dataclass_instance`: The dataclass or array instance to update.
+    *   `indices`: Indices where updates should be applied (1D array or tuple for advanced indexing).
+    *   `condition`: Boolean array indicating which updates should be applied.
+    *   `values_to_set`: Values to set when `condition` is `True` (compatible dataclass or scalar/array).
+    *   `unique_indices`: Optional caller promise that active indices are unique, enabling a single masked scatter.
+
+### **`xnp.compact(data, mask, *, size=None, fill_value=None)`**
+*   Xtructure extension (unlike `np.compress` or boolean indexing, returns `(compacted, count)` with a static JIT-safe output length `size or len(data)` padded at the tail).
+*   Preserves the relative order of entries where `mask` is `True` along axis 0, and returns `count = min(sum(mask), out_size)`.
+*   Tail entries are filled with `data.default()` (or explicit `SINGLE` `fill_value`) for `Xtructurable`, and `fill_value` (default `0`) for arrays.
+
+### **`xnp.sort_by_key(keys, data, *, axis=0, descending=False, stable=True)`**
+*   Xtructure extension (generalizes `jax.lax.sort_key_val` across multi-leaf `Xtructurable` dataclasses and multi-axis batches).
+*   Computes one sorting permutation of `keys` along the batch `axis` (with negative `axis` normalized against batch `ndim`) and applies it uniformly to every SoA leaf.
+
+### **`xnp.topk(keys, data, k, *, axis=-1, largest=True)`**
+*   Xtructure extension (generalizes `jax.lax.top_k` across multi-leaf `Xtructurable` dataclasses and trailing array axes).
+*   Extracts top-`k` indices once along the batch `axis` (handling `largest=False` via overflow-free `DTypeKind` order reversal on `int`/`uint`/`bool`/`float`) and gathers exact values from `keys` and `data`.
 
 ## Import Options
 
@@ -379,11 +389,4 @@ updated_data = xnp.update_on_condition(data, indices, condition, new_values)
 - `pad` automatically chooses the optimal padding strategy based on input parameters.
 - `where` automatically detects dataclass vs scalar arguments for appropriate field-wise operations.
 
-### **`xnp.where_no_broadcast(condition, x, y)`**
-*   Strict variant of `where` that forbids implicit broadcasting.
-
-**Usage notes:**
-- `condition`, `x`, and `y` must share identical dataclass structures and per-field shapes.
-- Raises `ValueError` if any field would require broadcasting or implicit dtype casting.
-- Helpful for catching accidental shape mismatches that standard `jnp.where` would silently broadcast.
 - `take` applies `jnp.take` to each field while maintaining dataclass structure.
