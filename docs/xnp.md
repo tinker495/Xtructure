@@ -285,18 +285,36 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 *   `x` and `y` must share identical PyTree structures, matching dataclass types, matching `None` positions, and exact per-leaf shapes and dtypes (`ArrayLike`, `Xtructurable`, or mixed nested PyTrees).
 *   `condition` may be a single boolean array matching every leaf shape or a matching-structure `condition` PyTree (allowing heterogeneous-shape masks per leaf without broadcasting); raises `TypeError` on structure mismatch or `ValueError` on shape/dtype mismatch.
 
-### **`xnp.unique_mask(val, key=None, filled=None, key_fn=None, batch_len=None, return_index=False, return_inverse=False)`**
-*   Xtructure extension (unlike `jnp.unique`, returns a fixed-shape boolean mask with optional priority tie-breaking so batches deduplicate cleanly inside `jax.jit`).
-*   **Input**: A batched `Xtructurable` (or any pytree accepted by `jax.vmap(key_fn)`).
+### **`xnp.unique_mask(val, key=None, filled=None, key_fn=None, batch_len=None, return_index=False, return_inverse=False, *, exact=False)`**
+*   Selects one active row per group with a fixed output shape under `jax.jit`.
+*   **Input**: An array, a batched `Xtructurable`, or a nested PyTree of these. All leaves must have the same leading dimension `N`. Scalar leaves and empty trees are invalid.
 *   **Parameters**:
-    *   `key`: Optional cost/priority array for tie-breaking. Lower costs are preferred. If `None`, returns first occurrence.
-    *   `filled`: Optional boolean array marking valid entries. If provided, only filled entries can be selected.
-    *   `key_fn`: Optional callable that produces hashable keys for uniqueness (vectorized via `jax.vmap`). Defaults to `lambda x: x.uint32ed`.
-    *   `batch_len`: Optional explicit batch length. If `None`, inferred from `val.shape[0]`.
-    *   `return_index`: If `True`, also return indices of unique elements.
-    *   `return_inverse`: If `True`, also return inverse indices for reconstructing original array.
-*   **Output**: Boolean mask array where `True` indicates the single, cheapest unique value to keep. If `return_index` or `return_inverse` is `True`, returns a tuple.
-*   **Error**: Raises `ValueError` if `key_fn` fails or key length doesn't match `batch_len`.
+    *   `key`: Optional length-`N` cost vector. The lowest cost wins. Ties and groups without a cost use the first active occurrence.
+    *   `filled`: Optional length-`N` boolean vector. Inactive rows cannot win or split a group.
+    *   `key_fn`: Optional per-row projection applied via `jax.vmap`. By default, all leaves contribute to the key. Non-`uint32` custom projections retain the `jnp.unique` path when `exact=False`.
+    *   `batch_len`: Optional explicit `N`. It must agree with every leaf.
+    *   `exact`: A static flag. Packed rows up to four `uint32` lanes (two with JAX x64 enabled) are sorted directly. Wider rows use a 128-bit hash by default. With `exact=True`, a 64-bit prefilter reduces sort workspace, then adjacent rows in each run are checked against every packed lane. Unequal keys split into distinct groups even if the hashes collide.
+    *   `return_index`: Include representative indices padded with `N`. Omit this when only the mask or inverse is needed to avoid index compaction.
+    *   `return_inverse`: Include a group number per input row. For packed keys, inactive rows receive `-1` and `indices[inverse[i]]` selects the representative of active row `i`.
+*   **Encoding**: Each leaf uses the Value Uint32 Encoding with independent per-row padding. Floating-point `-0.0` and `+0.0` form one key. All other bits, including NaN payloads, are retained in packed keys.
+*   **Output**: A length-`N` boolean mask, followed by any requested arrays in index, inverse order. A batch of length zero returns empty arrays. Rows with zero lanes all share one key.
+*   **Error**: Raises `ValueError` on missing or inconsistent batch axes and invalid cost or mask shapes.
+
+```python
+import jax.numpy as jnp
+import xtructure.numpy as xnp
+
+states = jnp.array([[1, 2], [1, 2], [1, 2]], dtype=jnp.uint8)
+actions = jnp.array([0, 1, 0])
+mask, indices, inverse = xnp.unique_mask(
+    (states, actions),
+    key=jnp.array([4, 2, 1]),
+    exact=True,
+    return_index=True,
+    return_inverse=True,
+)
+# indices[inverse] is [2, 1, 2]. Row 2 beats row 0 on cost.
+```
 
 ### **`xnp.update_on_condition(dataclass_instance, indices, condition, values_to_set, *, unique_indices=False)`**
 *   Xtructure extension (unlike raw `arr.at[indices].set(...)`, masks writes by `condition` and guarantees deterministic "first True wins" resolution on colliding indices).

@@ -611,12 +611,15 @@ def unique_mask(
     batch_len: int | None = None,
     return_index: bool = False,
     return_inverse: bool = False,
+    *,
+    exact: bool = False,
 ) -> Any:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): priority-aware dedup mask.
 
     Unlike ``jnp.unique``, this returns a fixed-shape boolean mask selecting one
     representative per unique item (with optional ``key`` cost tie-breaking and
     ``filled`` masking) so callers can deduplicate batches inside ``jax.jit``.
+    Pass ``exact=True`` to resolve hash collisions for wide array or PyTree rows.
     """
     return _dc_unique.unique_mask(
         val,
@@ -626,6 +629,7 @@ def unique_mask(
         batch_len=batch_len,
         return_index=return_index,
         return_inverse=return_inverse,
+        exact=exact,
     )
 
 

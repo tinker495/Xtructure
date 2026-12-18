@@ -147,12 +147,89 @@ def test_unique_mask_empty_batch():
     assert jnp.array_equal(mask, expected_mask)
 
 
-def test_unique_mask_error_no_uint32ed():
-    """Test that error is raised when val doesn't have uint32ed attribute."""
-    invalid_data = jnp.array([1, 2, 3])
+def test_unique_mask_array_batch_and_invalid_shapes():
+    # Author: tinker495. Raw arrays now carry row keys without a custom key_fn.
+    # A scalar or mismatched batch must fail before a reshape can mix unrelated rows.
+    assert xnp.unique_mask(jnp.array([1, 2, 3])).tolist() == [True, True, True]
+    assert xnp.unique_mask(jnp.array([2, 1, 2])).tolist() == [True, True, False]
+    with pytest.raises(ValueError, match="leading batch dimension"):
+        xnp.unique_mask(jnp.array(1))
+    with pytest.raises(ValueError, match="leading batch dimension"):
+        xnp.unique_mask((jnp.arange(3), {"state": jnp.ones((2, 3))}), exact=True)
+    with pytest.raises(ValueError, match="leading batch dimension"):
+        xnp.unique_mask(jnp.arange(4), batch_len=2)
+    with pytest.raises(ValueError, match="filled"):
+        xnp.unique_mask(jnp.arange(3), filled=jnp.ones((3, 1), dtype=jnp.bool_))
 
-    with pytest.raises(ValueError, match="key_fn failed to generate hashable keys"):
-        xnp.unique_mask(invalid_data)
+
+def test_unique_mask_nested_mixed_keys():
+    # Author: tinker495. A state and its auxiliary arrays form a single key.
+    # Per-leaf padding must retain the last byte, sign bits of integers and
+    # fractional values. Only the sign of floating-point zero is insignificant.
+    state = HashableData.default(shape=(6,)).replace(
+        id=jnp.array([1, 1, 1, 1, 1, 2], dtype=jnp.uint32),
+        value=jnp.array([0.0, -0.0, 0.0, 0.0, 0.0, 0.0], dtype=jnp.float32),
+    )
+    keys = (
+        state,
+        {
+            "code": jnp.array([[1, 2, 3], [1, 2, 3], [1, 2, 4]] + [[1, 2, 3]] * 3, jnp.uint8),
+            "action": jnp.array([-1, -1, -1, 1, -1, -1], jnp.int32),
+            "score": (
+                jnp.array([-0.0, 0.0, 0.0, 0.0, 0.5, 0.0], jnp.float16),
+                jnp.array([0.0, -0.0, 0.0, 0.0, 0.0, 0.0], jnp.bfloat16),
+            ),
+        },
+    )
+    mask, inverse = jax.jit(lambda x: xnp.unique_mask(x, exact=True, return_inverse=True))(keys)
+    assert mask.tolist() == [True, False, True, True, True, True]
+    assert inverse[0] == inverse[1]
+    assert len(set(inverse.tolist())) == 5
+
+
+def test_unique_mask_exact_collision_priority_and_filled():
+    # Author: tinker495. Pairs of high bits cancel in the four 32-bit hashes.
+    # The interleaved rows need multiple splits, each preserving the cheapest
+    # active representative and the original order of ties within its group.
+    high = 0x80000000
+    a = [0, 0, 0, 0, 0]
+    b = [0, 0, 0, high, high]
+    c = [high, high, 0, 0, 0]
+    rows = jnp.array([a, b, c, a, b, c, b], dtype=jnp.uint32)
+    costs = jnp.array([5, 0, 2, 1, 3, 2, 4])
+    filled = jnp.array([True, False, True, True, True, True, True])
+
+    @jax.jit
+    def select(x, key, active):
+        return xnp.unique_mask(x, key, active, exact=True, return_index=True, return_inverse=True)
+
+    mask, indices, inverse = select(rows, costs, filled)
+    assert mask.tolist() == [False, False, True, True, True, False, False]
+    assert indices[3:].tolist() == [7, 7, 7, 7]
+    assert inverse[1] == -1
+    assert indices[inverse[filled]].tolist() == [3, 2, 3, 4, 2, 4]
+
+    mask, indices, inverse = select(rows, costs, jnp.zeros_like(filled))
+    assert not mask.any()
+    assert indices.tolist() == [7] * 7
+    assert inverse.tolist() == [-1] * 7
+
+
+def test_unique_mask_exact_empty_batch_and_zero_width():
+    # Author: tinker495. Empty batches still need all requested static outputs.
+    # A non-empty batch of empty keys instead has one group of equivalent rows.
+    @jax.jit
+    def select(x):
+        return xnp.unique_mask(x, exact=True, return_index=True, return_inverse=True)
+
+    mask, indices, inverse = select((jnp.empty((0, 5), jnp.uint32), jnp.empty((0,), jnp.uint8)))
+    assert mask.shape == indices.shape == inverse.shape == (0,)
+    assert mask.dtype == jnp.bool_
+    assert indices.dtype == inverse.dtype == jnp.int32
+    mask, indices, inverse = select(jnp.empty((3, 0), dtype=jnp.uint32))
+    assert mask.tolist() == [True, False, False]
+    assert indices.tolist() == [0, 3, 3]
+    assert inverse.tolist() == [0, 0, 0]
 
 
 def test_unique_mask_error_key_length_mismatch():
