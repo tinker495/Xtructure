@@ -19,6 +19,7 @@ from xtructure.core.array_ops import (
 )
 from xtructure.core.protocol import Xtructurable
 from xtructure.core.pytree_ops import (
+    flatten_payload,
     is_payload_leaf,
     map_payload_leaves,
     normalize_1d_payload,
@@ -85,9 +86,13 @@ def compact(
     else:
         fill_leaves, fill_treedef = jax.tree_util.tree_flatten(fill_value, is_leaf=is_payload_leaf)
         if fill_treedef != treedef:
-            raise ValueError(
-                f"`fill_value` tree structure {fill_treedef} must match `data` structure {treedef}."
-            )
+            flat_fill_leaves, flat_fill_treedef = flatten_payload(fill_value)
+            if flat_fill_treedef == treedef:
+                fill_leaves, fill_treedef = flat_fill_leaves, flat_fill_treedef
+            else:
+                raise ValueError(
+                    f"`fill_value` tree structure {fill_treedef} must match `data` structure {treedef}."
+                )
 
     dst, count = _compact_positions(mask_arr, out_size)
     out_leaves: list[Any] = []

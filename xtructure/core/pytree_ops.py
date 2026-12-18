@@ -20,20 +20,42 @@ def is_payload_leaf(node: Any) -> bool:
     return node is None or isinstance(node, Xtructurable)
 
 
+def _is_scalar_item(node: Any) -> bool:
+    return (
+        node is not None
+        and not isinstance(
+            node, (Xtructurable, jax.Array, np.ndarray, list, tuple, dict, str, bytes)
+        )
+        and isinstance(node, (bool, int, float, complex, np.generic))
+    )
+
+
+def _rectangular_scalar_shape(node: Any) -> tuple[int, ...] | None:
+    """Return the shape if ``node`` is a non-empty rectangular nested sequence of scalars."""
+    if not isinstance(node, (list, tuple)) or not node:
+        return None
+    first = node[0]
+    if _is_scalar_item(first):
+        if all(_is_scalar_item(item) for item in node[1:]):
+            return (len(node),)
+        return None
+    sub_shape = _rectangular_scalar_shape(first)
+    if sub_shape is None:
+        return None
+    for item in node[1:]:
+        if _rectangular_scalar_shape(item) != sub_shape:
+            return None
+    return (len(node), *sub_shape)
+
+
 def flatten_payload(data: Any) -> tuple[list[Any], jax.tree_util.PyTreeDef]:
-    """Flatten ``data`` while preserving ``Xtructurable``, ``None``, and 1D scalar sequences."""
+    """Flatten ``data`` while preserving ``Xtructurable``, ``None``, and rectangular scalar sequences."""
     if isinstance(data, Xtructurable):
         return jax.tree_util.tree_flatten(data, is_leaf=is_payload_leaf)
     if isinstance(data, (jax.Array, np.ndarray)):
         return jax.tree_util.tree_flatten(jnp.asarray(data))
-    if isinstance(data, (list, tuple)) and data:
-        if all(
-            not isinstance(item, (Xtructurable, jax.Array, np.ndarray, list, tuple, dict))
-            and item is not None
-            and np.ndim(item) == 0
-            for item in data
-        ):
-            return jax.tree_util.tree_flatten(jnp.asarray(data))
+    if _rectangular_scalar_shape(data) is not None:
+        return jax.tree_util.tree_flatten(jnp.asarray(data))
     return jax.tree_util.tree_flatten(data, is_leaf=is_payload_leaf)
 
 
