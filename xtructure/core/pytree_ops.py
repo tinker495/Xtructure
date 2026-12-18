@@ -218,7 +218,9 @@ def _has_empty_container(node: Any) -> bool:
         return len(node) == 0 or any(_has_empty_container(v) for v in node.values())
     if isinstance(node, (list, tuple, set)):
         return len(node) == 0 or any(_has_empty_container(v) for v in node)
-    children, _ = jax.tree_util.tree_flatten(node, is_leaf=_is_item_spec_leaf)
+    children, treedef = jax.tree_util.tree_flatten(node, is_leaf=_is_item_spec_leaf)
+    if treedef == _LEAF_TREEDEF:
+        return False
     return not children or any(_has_empty_container(child) for child in children)
 
 

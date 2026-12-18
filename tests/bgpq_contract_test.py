@@ -220,3 +220,7 @@ def test_bgpq_pytree_and_array_values():
         BGPQ.build(8, batch_size, jax.ShapeDtypeStruct((-1,), jnp.float32))
     with pytest.raises(TypeError, match="Xtructurable subclasses or jax.ShapeDtypeStruct"):
         BGPQ.build(8, batch_size, (HeapValueABC, None))
+    with pytest.raises(TypeError, match="Xtructurable subclasses or jax.ShapeDtypeStruct"):
+        BGPQ.build(8, batch_size, {"value": 123})
+    with pytest.raises(TypeError, match="Xtructurable subclasses or jax.ShapeDtypeStruct"):
+        BGPQ.build(8, batch_size, jnp.zeros((2,), dtype=jnp.float32))
