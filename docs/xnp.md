@@ -291,11 +291,11 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 *   **Parameters**:
     *   `key`: Optional length-`N` cost vector. The lowest cost wins. Ties and groups without a cost use the first active occurrence.
     *   `filled`: Optional length-`N` boolean vector. Inactive rows cannot win or split a group.
-    *   `key_fn`: Optional per-row projection applied via `jax.vmap`. By default, all leaves contribute to the key. Non-`uint32` custom projections retain the `jnp.unique` path when `exact=False`.
+    *   `key_fn`: Optional per-row projection applied via `jax.vmap`. By default, all leaves contribute to the key. For non-`uint32` projections with `exact=False`, `jnp.unique` supplies the group IDs. All paths use the same priority and masking rules.
     *   `batch_len`: Optional explicit `N`. It must agree with every leaf.
     *   `exact`: A static flag. Packed rows up to four `uint32` lanes (two with JAX x64 enabled) are sorted directly. Wider rows use a 128-bit hash by default. With `exact=True`, a 64-bit prefilter reduces sort workspace, then adjacent rows in each run are checked against every packed lane. Unequal keys split into distinct groups even if the hashes collide.
     *   `return_index`: Include representative indices padded with `N`. Omit this when only the mask or inverse is needed to avoid index compaction.
-    *   `return_inverse`: Include a group number per input row. For packed keys, inactive rows receive `-1` and `indices[inverse[i]]` selects the representative of active row `i`.
+    *   `return_inverse`: Include a group number per input row. Inactive rows receive `-1` and `indices[inverse[i]]` selects the representative of active row `i`.
 *   **Encoding**: Each leaf uses the Value Uint32 Encoding with independent per-row padding. Floating-point `-0.0` and `+0.0` form one key. All other bits, including NaN payloads, are retained in packed keys.
 *   **Output**: A length-`N` boolean mask, followed by any requested arrays in index, inverse order. A batch of length zero returns empty arrays. Rows with zero lanes all share one key.
 *   **Error**: Raises `ValueError` on missing or inconsistent batch axes and invalid cost or mask shapes.

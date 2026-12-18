@@ -43,127 +43,6 @@ def _compact_unique_indices(
     return _compact_array_with_dst(perm, dst, batch_len, fill_value=batch_len)
 
 
-def _unique_indices_from_mask(final_mask: jnp.ndarray, batch_len: int) -> jnp.ndarray:
-    indices = jnp.arange(batch_len, dtype=jnp.int32)
-    return _compact_unique_indices(indices, final_mask, batch_len)
-
-
-def _unique_mask_from_custom_keys(
-    unique_keys: jnp.ndarray,
-    key: jnp.ndarray | None,
-    filled: jnp.ndarray | None,
-    batch_len: int,
-    return_index: bool,
-    return_inverse: bool,
-) -> jax.Array | tuple:
-    """Exact non-uint32 path backed by ``jnp.unique``.
-
-    This preserves full precision for custom key functions that return
-    non-uint32 values. Default Value Uint32 Encoding keys stay on the lexsort
-    path where profiling shows steadier performance across duplicate
-    distributions.
-    """
-    unique_input = unique_keys
-    if filled is not None:
-        flat_keys = unique_keys.reshape(batch_len, -1)
-        filled_col = filled.reshape(batch_len, 1).astype(flat_keys.dtype)
-        unique_input = jnp.concatenate([flat_keys, filled_col], axis=1)
-
-    if key is None and not return_inverse:
-        _, unique_indices = jnp.unique(
-            unique_input,
-            axis=0,
-            size=batch_len,
-            return_index=True,
-        )
-        final_mask = jnp.zeros(batch_len, dtype=jnp.bool_).at[unique_indices].set(True)
-        if filled is not None:
-            final_mask = jnp.logical_and(final_mask, filled)
-
-        if not return_index:
-            return final_mask
-        return (final_mask, _unique_indices_from_mask(final_mask, batch_len))
-
-    batch_idx = jnp.arange(batch_len, dtype=jnp.int32)
-
-    if key is None:
-        _, inv = jnp.unique(
-            unique_input,
-            axis=0,
-            size=batch_len,
-            return_inverse=True,
-        )
-        candidate_indices = (
-            jnp.where(filled, batch_idx, batch_len) if filled is not None else batch_idx
-        )
-
-        representative_per_group = (
-            jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inv].min(candidate_indices)
-        )
-        representative_per_group = jnp.where(
-            representative_per_group == batch_len, 0, representative_per_group
-        )
-        representative_for_item = representative_per_group[inv]
-        final_mask = batch_idx == representative_for_item
-        if filled is not None:
-            final_mask = jnp.logical_and(final_mask, filled)
-
-        if not return_index and not return_inverse:
-            return final_mask
-
-        returns = (final_mask,)
-        if return_index:
-            returns += (_unique_indices_from_mask(final_mask, batch_len),)
-        if return_inverse:
-            returns += (inv,)
-        return returns
-
-    # Cost-aware exact path intentionally asks for both index and inverse:
-    # asking jnp.unique for both return_index and return_inverse is faster for
-    # duplicate-heavy exact workloads than the inverse-only lowering.
-    _, _unique_indices, inv = jnp.unique(
-        unique_input,
-        axis=0,
-        size=batch_len,
-        return_index=True,
-        return_inverse=True,
-    )
-
-    if filled is not None:
-        inf_fill = jnp.array(jnp.inf, dtype=key.dtype)
-        masked_key = jnp.where(filled, key, inf_fill)
-    else:
-        masked_key = key
-
-    min_costs_per_group = jnp.full((batch_len,), jnp.inf, dtype=key.dtype)
-    min_costs_per_group = min_costs_per_group.at[inv].min(masked_key)
-
-    min_cost_for_each_item = min_costs_per_group[inv]
-    is_min_cost = masked_key == min_cost_for_each_item
-
-    can_be_considered = jnp.logical_and(is_min_cost, filled) if filled is not None else is_min_cost
-    indices_to_consider = jnp.where(can_be_considered, batch_idx, batch_len)
-
-    winning_indices_per_group = jnp.full((batch_len,), batch_len, dtype=jnp.int32)
-    winning_indices_per_group = winning_indices_per_group.at[inv].min(indices_to_consider)
-
-    winning_index_for_each_item = winning_indices_per_group[inv]
-    final_mask = batch_idx == winning_index_for_each_item
-
-    if filled is None:
-        final_mask = jnp.logical_and(final_mask, key < jnp.inf)
-
-    if not return_index and not return_inverse:
-        return final_mask
-
-    returns = (final_mask,)
-    if return_index:
-        returns += (_unique_indices_from_mask(final_mask, batch_len),)
-    if return_inverse:
-        returns += (inv,)
-    return returns
-
-
 def _run_starts(columns: tuple[jax.Array, ...]) -> jax.Array:
     changed = columns[0][1:] != columns[0][:-1]
     for column in columns[1:]:
@@ -272,7 +151,7 @@ def unique_mask(
     """Select one minimum-cost active row per group, breaking ties by input order.
 
     Narrow keys are sorted directly. Wide keys use a 128-bit hash by default
-    or a 64-bit prefilter followed by exact refinement. For packed keys,
+    or a 64-bit prefilter followed by exact refinement. Representative
     indices are padded with the batch length. Inactive rows have inverse
     index -1 and cannot win or participate in collision detection.
     """
@@ -297,7 +176,10 @@ def unique_mask(
     if key_fn is not None:
         val = jax.vmap(key_fn)(val)
         if not exact and val.dtype != jnp.uint32 and val.size:
-            return _unique_mask_from_custom_keys(val, key, filled, n, return_index, return_inverse)
+            # Preserve jnp.unique's value equality for custom projections. Elect
+            # representatives from group IDs so priority and inverse use one order.
+            _, group_ids = jnp.unique(val, axis=0, size=n, return_inverse=True)
+            val = group_ids.astype(jnp.uint32)
 
     blocks = [
         batched_leaf_to_uint32_rows(leaf, n, normalize_float_zero=True)
