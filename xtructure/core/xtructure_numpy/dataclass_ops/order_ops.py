@@ -134,7 +134,7 @@ def sort_by_key(
         keys_arr, norm_axis, descending=descending, stable=stable
     )
     out_leaves = map_payload_leaves(
-        normalized_leaves, lambda x: _gather_by_indices(x, perm, norm_axis, keys_arr.ndim)
+        normalized_leaves, lambda x: _gather_by_indices(x, perm, norm_axis)
     )
     return sorted_keys, jax.tree_util.tree_unflatten(treedef, out_leaves)
 
@@ -173,6 +173,6 @@ def topk(
 
     top_keys, indices = _topk_indices(keys_arr, k_int, norm_axis, largest=largest)
     out_leaves = map_payload_leaves(
-        normalized_leaves, lambda x: _gather_by_indices(x, indices, norm_axis, keys_arr.ndim)
+        normalized_leaves, lambda x: _gather_by_indices(x, indices, norm_axis)
     )
     return top_keys, jax.tree_util.tree_unflatten(treedef, out_leaves)

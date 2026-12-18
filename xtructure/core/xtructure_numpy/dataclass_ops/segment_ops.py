@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike
 
 from xtructure.core.array_ops import (
+    _gather_by_indices,
     _segment_reduce_array,
     _segmented_scan_tree,
     _segmented_sort_perm,
@@ -100,5 +101,5 @@ def segmented_sort(
     )
     if n == 0:
         return sorted_keys, jax.tree_util.tree_unflatten(treedef, normalized_leaves)
-    out_leaves = map_payload_leaves(normalized_leaves, lambda x: jnp.take(x, perm, axis=0))
+    out_leaves = map_payload_leaves(normalized_leaves, lambda x: _gather_by_indices(x, perm, 0))
     return sorted_keys, jax.tree_util.tree_unflatten(treedef, out_leaves)
