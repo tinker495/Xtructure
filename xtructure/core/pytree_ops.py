@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import jax
@@ -169,6 +170,145 @@ def normalize_batch_payload(
                 )
             normalized.append(leaf_arr)
     return normalized, treedef
+
+
+@dataclass(frozen=True)
+class ArraySpec:
+    """Hashable specification for an array leaf stored with per-item ``shape`` and ``dtype``."""
+
+    shape: tuple[int, ...]
+    dtype: jnp.dtype
+
+
+ItemSpecLeaf = type[Xtructurable] | ArraySpec
+
+
+def _is_item_spec_leaf(node: Any) -> bool:
+    """Treat ``None``, types, ``ShapeDtypeStruct``, and ``ArraySpec`` as ItemSpec leaves."""
+    return node is None or isinstance(node, (type, jax.ShapeDtypeStruct, ArraySpec))
+
+
+def _is_xtructurable_subclass(node: Any) -> bool:
+    return isinstance(node, type) and issubclass(node, Xtructurable) and node is not Xtructurable
+
+
+@dataclass(frozen=True)
+class ItemSpec:
+    """Hashable normalized container specification supporting Xtructurable and arrays."""
+
+    leaves: tuple[ItemSpecLeaf, ...]
+    treedef: jax.tree_util.PyTreeDef
+
+    def allocate(self, batch_shape: tuple[int, ...]) -> Any:
+        """Allocate default/zero storage with leading ``batch_shape``."""
+        allocated: list[Any] = []
+        for leaf in self.leaves:
+            if isinstance(leaf, ArraySpec):
+                allocated.append(jnp.zeros(batch_shape + leaf.shape, dtype=leaf.dtype))
+            else:
+                allocated.append(leaf.default(batch_shape))
+        return jax.tree_util.tree_unflatten(self.treedef, allocated)
+
+
+def _has_empty_container(node: Any) -> bool:
+    """Return ``True`` if ``node`` contains an empty built-in container."""
+    if _is_item_spec_leaf(node):
+        return False
+    if isinstance(node, dict):
+        return len(node) == 0 or any(_has_empty_container(v) for v in node.values())
+    if isinstance(node, (list, tuple, set)):
+        return len(node) == 0 or any(_has_empty_container(v) for v in node)
+    children, treedef = jax.tree_util.tree_flatten(node, is_leaf=_is_item_spec_leaf)
+    if treedef == _LEAF_TREEDEF:
+        return False
+    return not children or any(_has_empty_container(child) for child in children)
+
+
+def parse_item_spec(spec: Any, *, op_name: str = "spec") -> ItemSpec:
+    """Normalize a ``type[Xtructurable]``, ``jax.ShapeDtypeStruct``, or nested PyTree into ``ItemSpec``."""
+    if isinstance(spec, ItemSpec):
+        return spec
+    if _has_empty_container(spec):
+        raise ValueError(f"`{op_name}` requires a non-empty item specification.")
+    raw_leaves, treedef = jax.tree_util.tree_flatten(spec, is_leaf=_is_item_spec_leaf)
+    if not raw_leaves:
+        raise ValueError(f"`{op_name}` requires a non-empty item specification.")
+
+    parsed_leaves: list[ItemSpecLeaf] = []
+    for leaf in raw_leaves:
+        if isinstance(leaf, (ArraySpec, jax.ShapeDtypeStruct)):
+            shape = tuple(int(dim) for dim in leaf.shape)
+            if any(dim < 0 for dim in shape):
+                raise ValueError(f"`{op_name}` array shape must be non-negative, got {shape}.")
+            parsed_leaves.append(
+                leaf
+                if isinstance(leaf, ArraySpec)
+                else ArraySpec(shape=shape, dtype=jnp.dtype(leaf.dtype))
+            )
+        elif _is_xtructurable_subclass(leaf):
+            parsed_leaves.append(leaf)
+        else:
+            raise TypeError(
+                f"`{op_name}` leaves must be Xtructurable subclasses or jax.ShapeDtypeStruct, "
+                f"got {leaf!r}."
+            )
+    return ItemSpec(leaves=tuple(parsed_leaves), treedef=treedef)
+
+
+def tree_index(tree: Any, index: Any) -> Any:
+    """Index every PyTree array leaf at ``index``."""
+    return jax.tree_util.tree_map(lambda x: x[index], tree)
+
+
+def tree_slice(tree: Any, start: int, stop: int) -> Any:
+    """Slice axis 0 of every PyTree array leaf over ``[start:stop]``."""
+    return jax.tree_util.tree_map(lambda x: x[start:stop], tree)
+
+
+def tree_concatenate(a: Any, b: Any, axis: int = 0) -> Any:
+    """Concatenate matching PyTree leaves along ``axis``."""
+    return jax.tree_util.tree_map(lambda x, y: jnp.concatenate((x, y), axis=axis), a, b)
+
+
+def tree_stack(trees: tuple[Any, ...], axis: int = 0) -> Any:
+    """Stack matching PyTrees along ``axis``."""
+    return jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=axis), *trees)
+
+
+def tree_where(cond: jax.Array, a: Any, b: Any) -> Any:
+    """Select per-leaf elements from ``a`` or ``b`` using ``cond``."""
+    return jax.tree_util.tree_map(lambda x, y: jnp.where(cond, x, y), a, b)
+
+
+def tree_cast_like(val: Any, ref: Any) -> Any:
+    """Coerce ``val`` leaves to match the structure and dtypes of ``ref``."""
+    return jax.tree_util.tree_map(lambda v, s: jnp.asarray(v, dtype=s.dtype), val, ref)
+
+
+def allocate_like_payload(
+    payload: Any,
+    target_batch_shape: tuple[int, ...],
+    *,
+    current_batch_ndim: int = 1,
+    op_name: str = "payload",
+) -> Any:
+    """Allocate default/zero storage matching ``payload`` leaves with ``target_batch_shape``."""
+    leaves, treedef = require_non_empty_payload(payload, op_name)
+    out_leaves: list[Any] = []
+    for leaf in leaves:
+        if leaf is None:
+            raise TypeError(f"`{op_name}` does not support `None` leaves.")
+        if isinstance(leaf, Xtructurable):
+            out_leaves.append(type(leaf).default(target_batch_shape))
+        else:
+            arr = jnp.asarray(leaf)
+            if arr.ndim < current_batch_ndim:
+                raise ValueError(
+                    f"`{op_name}` leaf ndim {arr.ndim} is smaller than batch ndim {current_batch_ndim}."
+                )
+            item_shape = arr.shape[current_batch_ndim:]
+            out_leaves.append(jnp.zeros(target_batch_shape + item_shape, dtype=arr.dtype))
+    return jax.tree_util.tree_unflatten(treedef, out_leaves)
 
 
 def resolve_paired_or_scalar_arg(

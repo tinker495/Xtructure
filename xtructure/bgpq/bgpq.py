@@ -3,7 +3,7 @@ Batched GPU Priority Queue (BGPQ) Implementation
 This module provides a JAX-compatible priority queue optimized for GPU operations.
 Key features:
 - Fully batched operations for GPU efficiency
-- Supports custom value types through dataclass
+- Supports custom value specs through ``Xtructurable`` subclasses, ``jax.ShapeDtypeStruct``, or PyTrees
 - Uses infinity padding for unused slots
 - Maintains sorted order for efficient min/max operations
 """
@@ -20,6 +20,7 @@ from ..core.array_ops import _where_no_broadcast
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.protocol import Xtructurable
+from ..core.pytree_ops import ItemSpec, parse_item_spec
 from ._delete import _bgpq_delete_mins_jit
 from ._insert import (
     _bgpq_insert_jit,
@@ -34,7 +35,12 @@ from ._insert import (
 
 
 @partial(jax.jit, static_argnums=(0, 1, 2, 3))
-def _bgpq_build_jit(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float32):
+def _bgpq_build_jit(
+    total_size: int,
+    batch_size: int,
+    value_spec: ItemSpec,
+    key_dtype: Any = jnp.float32,
+):
     # Calculate branch size, rounding up if total_size not divisible by batch_size
     branch_size = (
         total_size // batch_size if total_size % batch_size == 0 else total_size // batch_size + 1
@@ -47,9 +53,9 @@ def _bgpq_build_jit(total_size, batch_size, value_class=Xtructurable, key_dtype=
     # Keep buffer length at batch_size with buffer_size <= batch_size - 1 so
     # merges stay 2 * batch_size aligned while retaining at least one +inf tail slot.
     key_store = jnp.full((branch_size, batch_size), jnp.inf, dtype=key_dtype)
-    val_store = value_class.default((branch_size, batch_size))
+    val_store = value_spec.allocate((branch_size, batch_size))
     key_buffer = jnp.full((batch_size,), jnp.inf, dtype=key_dtype)
-    val_buffer = value_class.default((batch_size,))
+    val_buffer = value_spec.allocate((batch_size,))
 
     return BGPQ(
         max_size=max_size,
@@ -87,16 +93,21 @@ class BGPQ:
     branch_size: int
     batch_size: int
     key_store: jax.Array  # shape = (branch_size, batch_size)
-    val_store: Xtructurable  # shape = (branch_size, batch_size, ...)
+    val_store: Any  # shape = (branch_size, batch_size, ...) across all payload leaves
     key_buffer: jax.Array  # shape = (batch_size,), <= batch_size - 1 active items + >= 1 +inf tail
-    val_buffer: Xtructurable  # shape = (batch_size, ...)
+    val_buffer: Any  # shape = (batch_size, ...) across all payload leaves
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with the given fields replaced (bound by @base_dataclass at runtime)."""
         return dataclasses.replace(self, **changes)
 
     @staticmethod
-    def build(total_size, batch_size, value_class=Xtructurable, key_dtype=jnp.float32) -> "BGPQ":
+    def build(
+        total_size: int,
+        batch_size: int,
+        value_class: Any = Xtructurable,
+        key_dtype: Any = jnp.float32,
+    ) -> "BGPQ":
         """
         Create a new BGPQ instance with specified capacity.
 
@@ -104,14 +115,18 @@ class BGPQ:
             total_size: Total number of elements the queue can store
             batch_size: Size of batched operations (``batch_size % 128 == 0`` is
                 recommended for 128-lane GPU/TPU alignment)
-            value_class: Class to use for storing values (must implement default())
+            value_class: Value specification — an ``Xtructurable`` subclass, a
+                ``jax.ShapeDtypeStruct``, or an arbitrary non-empty PyTree of both
             key_dtype: Floating-point key dtype (defaults to ``jnp.float32`` for
                 native 32-bit VPU arithmetic and 2^24 integer precision)
 
         Returns:
             BGPQ: A new priority queue instance initialized with empty storage
         """
-        return _bgpq_build_jit(total_size, batch_size, value_class, key_dtype)
+        # Normalize PyTree containers such as dict/list into a hashable ItemSpec
+        # before entering jit(static_argnums=...).
+        value_spec = parse_item_spec(value_class, op_name="BGPQ.build")
+        return _bgpq_build_jit(total_size, batch_size, value_spec, key_dtype)
 
     @property
     def size(self):
@@ -131,7 +146,7 @@ class BGPQ:
         # Root row stays sorted nondecreasing and <= key_buffer across insert/delete.
         return self.key_store[0, 0]
 
-    def merge_buffer(self, blockk: chex.Array, blockv: Xtructurable):
+    def merge_buffer(self, blockk: chex.Array, blockv: Any):
         """
         Merge buffer contents with block contents, handling overflow conditions.
 
@@ -153,27 +168,27 @@ class BGPQ:
         return _bgpq_merge_buffer_jit(self, blockk, blockv)
 
     @staticmethod
-    def make_batched(key: chex.Array, val: Xtructurable, batch_size: int):
+    def make_batched(key: chex.Array, val: Any, batch_size: int):
         """
         Convert unbatched arrays into batched format suitable for the queue.
 
         Args:
             key: Array of keys to batch
-            val: Xtructurable of values to batch
+            val: Value payload (Xtructurable, array, or PyTree) to batch
             batch_size: Desired batch size
 
         Returns:
             tuple containing:
                 - Batched key array
-                - Batched value array
+                - Batched value payload
         """
         return _bgpq_make_batched_jit(key, val, batch_size)
 
-    def make_batched_like(self, key: chex.Array, val: Xtructurable):
+    def make_batched_like(self, key: chex.Array, val: Any):
         """Pad `key`/`val` to this heap's `batch_size` (a `static_fields` config)."""
         return _bgpq_make_batched_like_jit(self, key, val)
 
-    def insert(self, block_key: chex.Array, block_val: Xtructurable) -> "BGPQ":
+    def insert(self, block_key: chex.Array, block_val: Any) -> "BGPQ":
         """
         Insert new elements into the priority queue.
         Maintains heap property through merge operations and heapification.
@@ -188,12 +203,12 @@ class BGPQ:
         """
         return _bgpq_insert_jit(self, block_key, block_val)
 
-    def insert_sorted(self, block_key: chex.Array, block_val: Xtructurable) -> "BGPQ":
+    def insert_sorted(self, block_key: chex.Array, block_val: Any) -> "BGPQ":
         """Insert a stable, nondecreasing key/value block without sorting again."""
         return _bgpq_insert_sorted_jit(self, block_key, block_val)
 
     def insert_sorted_masked(
-        self, block_key: chex.Array, block_val: Xtructurable, mask: chex.Array
+        self, block_key: chex.Array, block_val: Any, mask: chex.Array
     ) -> "BGPQ":
         """Insert entries where ``mask`` is True from an already-nondecreasing block.
 
@@ -203,7 +218,7 @@ class BGPQ:
         """
         return _bgpq_insert_sorted_masked_jit(self, block_key, block_val, mask)
 
-    def insert_rows(self, block_keys: chex.Array, block_vals: Xtructurable, n_rows) -> "BGPQ":
+    def insert_rows(self, block_keys: chex.Array, block_vals: Any, n_rows) -> "BGPQ":
         """Insert rows ``block_keys[:n_rows]`` (shape ``[k, batch_size]``, ``n_rows <= k``).
 
         Same result as one ``insert`` per row, but the rows' heapify passes run as
@@ -211,9 +226,7 @@ class BGPQ:
         """
         return _bgpq_insert_rows_jit(self, block_keys, block_vals, n_rows)
 
-    def insert_sorted_rows(
-        self, block_keys: chex.Array, block_vals: Xtructurable, n_rows
-    ) -> "BGPQ":
+    def insert_sorted_rows(self, block_keys: chex.Array, block_vals: Any, n_rows) -> "BGPQ":
         """``insert_rows`` for rows that are each a stable, nondecreasing block."""
         return _bgpq_insert_sorted_rows_jit(self, block_keys, block_vals, n_rows)
 
@@ -225,6 +238,6 @@ class BGPQ:
             tuple containing:
                 - Updated heap instance
                 - Array of minimum keys removed
-                - Xtructurable of corresponding values
+                - Corresponding values (matching stored payload PyTree structure)
         """
         return _bgpq_delete_mins_jit(self)
