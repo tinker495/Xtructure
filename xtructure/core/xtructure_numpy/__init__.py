@@ -8,11 +8,9 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
 
 from xtructure.core.array_ops import (
-    _compact_array,
     _segment_reduce_array,
     _segmented_scan_tree,
     _segmented_sort_array,
-    _sort_by_key_array,
     _topk_array,
     _update_array_on_condition,
 )
@@ -27,6 +25,7 @@ from .dataclass_ops import shape_ops as _dc_shape
 from .dataclass_ops import unique_ops as _dc_unique
 
 _XtructureT = TypeVar("_XtructureT", bound=Xtructurable)
+_TreeT = TypeVar("_TreeT")
 
 
 def _check_homogeneous_inputs(func_name: str, arrays_list: list[Any]) -> bool:
@@ -693,22 +692,31 @@ def compact(
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
+@overload
 def compact(
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     mask: ArrayLike,
     *,
     size: int | None = None,
     fill_value: Any = None,
-) -> tuple[Xtructurable, jax.Array] | tuple[jax.Array, jax.Array]:
+) -> tuple[_TreeT, jax.Array]: ...
+
+
+def compact(
+    data: Any,
+    mask: ArrayLike,
+    *,
+    size: int | None = None,
+    fill_value: Any = None,
+) -> tuple[Any, jax.Array]:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): static stream compaction.
 
     Unlike ``np.compress`` or boolean indexing, this returns ``(compacted, count)``
     with a static output length (``N`` or ``size``) padded at the tail so it runs
-    inside ``jax.jit`` while preserving active element order.
+    inside ``jax.jit`` while preserving active element order across an
+    ``Xtructurable``, an array, or a multi-payload PyTree using a single prefix sum.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_order.compact(data, mask, size=size, fill_value=fill_value)
-    return _compact_array(data, mask, size=size, fill_value=fill_value)
+    return _dc_order.compact(data, mask, size=size, fill_value=fill_value)
 
 
 @overload
@@ -733,23 +741,32 @@ def sort_by_key(
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
+@overload
 def sort_by_key(
     keys: ArrayLike,
-    data: Xtructurable | ArrayLike,
+    data: _TreeT,
     *,
     axis: int = 0,
     descending: bool = False,
     stable: bool = True,
-) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, _TreeT]: ...
+
+
+def sort_by_key(
+    keys: ArrayLike,
+    data: Any,
+    *,
+    axis: int = 0,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, Any]:
     """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf key-value sort.
 
-    Extends ``jax.lax.sort_key_val`` across multi-leaf ``Xtructurable`` payloads
-    (or trailing payload axes of an array) by computing one permutation of ``keys``
-    along the batch ``axis`` and applying it uniformly across every leaf.
+    Extends ``jax.lax.sort_key_val`` across multi-leaf ``Xtructurable`` dataclasses,
+    arrays, or arbitrary multi-payload PyTrees via a single ``jax.lax.sort`` pass
+    returning sorted keys directly without re-gathering keys from the permutation.
     """
-    if isinstance(data, Xtructurable):
-        return _dc_order.sort_by_key(keys, data, axis=axis, descending=descending, stable=stable)
-    return _sort_by_key_array(keys, data, axis=axis, descending=descending, stable=stable)
+    return _dc_order.sort_by_key(keys, data, axis=axis, descending=descending, stable=stable)
 
 
 @overload

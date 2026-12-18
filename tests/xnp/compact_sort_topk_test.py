@@ -217,3 +217,89 @@ def test_topk_largest_smallest_negative_axis_and_validation():
         xnp.topk(raw_keys, raw_data, -1, axis=0)
     with pytest.raises(ValueError):
         xnp.topk(raw_keys, raw_data, 4, axis=0)
+
+
+def test_sort_by_key_single_pass_ir_and_pytree_payloads():
+    # Author: tinker495. Verify X-1 (#176): xnp.sort_by_key eliminates extra key-gather
+    # ops by using a single jax.lax.sort pass, preserves exact NaN/descending/stable
+    # semantics, and supports nested mixed PyTrees (Xtructurable + jax.Array).
+    raw_keys = jnp.array([2.0, 1.0, jnp.nan, 2.0, -0.0, 0.0, jnp.inf, -jnp.inf], dtype=jnp.float32)
+    raw_payload = jnp.arange(8, dtype=jnp.int32)
+    lowered_ir = (
+        jax.jit(lambda k, v: xnp.sort_by_key(k, v, descending=True, stable=True))
+        .lower(raw_keys, raw_payload)
+        .as_text()
+    )
+    # 1D array payload needs 1 "stablehlo.gather" op for raw_payload and 0 gathers on raw_keys.
+    assert lowered_ir.count('"stablehlo.gather"') == 1
+
+    for desc in (False, True):
+        expected_perm = jnp.argsort(raw_keys, descending=desc, stable=True)
+        sk, sp = xnp.sort_by_key(raw_keys, raw_payload, descending=desc, stable=True)
+        assert jnp.array_equal(sp, raw_payload[expected_perm])
+        assert jnp.array_equal(sk, raw_keys[expected_perm], equal_nan=True)
+
+    # Nested mixed PyTree (1D and 2D axis=-1) sorted once across all payloads.
+    dc = SimpleData(
+        id=jnp.array([10, 20, 30, 40], dtype=jnp.uint32),
+        value=jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32),
+    )
+    extra = jnp.arange(8, dtype=jnp.int32).reshape(4, 2)
+    keys = jnp.array([3, 1, 3, 2], dtype=jnp.int32)
+    sk_tree, sorted_dict = jax.jit(
+        lambda k, p: xnp.sort_by_key(k, p, descending=False, stable=True)
+    )(keys, {"dc": dc, "extra": extra})
+    assert jnp.array_equal(sk_tree, jnp.array([1, 2, 3, 3], dtype=jnp.int32))
+    assert jnp.array_equal(sorted_dict["dc"].id, jnp.array([20, 40, 10, 30], dtype=jnp.uint32))
+    assert jnp.array_equal(
+        sorted_dict["extra"], jnp.array([[2, 3], [6, 7], [0, 1], [4, 5]], dtype=jnp.int32)
+    )
+
+    keys_2d = jnp.array([[3.0, 1.0, 2.0], [10.0, 30.0, 20.0]], dtype=jnp.float32)
+    vec = VectorData.default((2, 3)).replace(
+        position=jnp.arange(18, dtype=jnp.float32).reshape(2, 3, 3),
+    )
+    arr_2d = jnp.arange(6, dtype=jnp.int32).reshape(2, 3)
+    _, (svec_2d, sarr_2d) = xnp.sort_by_key(keys_2d, (vec, arr_2d), axis=-1)
+    assert jnp.array_equal(svec_2d.position[0, :, 0], jnp.array([3.0, 6.0, 0.0], dtype=jnp.float32))
+    assert jnp.array_equal(sarr_2d, jnp.array([[1, 2, 0], [3, 5, 4]], dtype=jnp.int32))
+
+    # Empty PyTree must fail fast.
+    with pytest.raises(ValueError):
+        xnp.sort_by_key(keys, ())
+
+
+def test_compact_pytree_payloads_and_fill_validation():
+    # Author: tinker495. Verify X-1 (#176): xnp.compact compacts mixed PyTrees of
+    # Xtructurable and arrays using a shared prefix sum, handles full and partial None
+    # fill_value PyTrees, and rejects mismatched fill_value or empty payloads.
+    dc = SimpleData(
+        id=jnp.array([10, 20, 30, 40], dtype=jnp.uint32),
+        value=jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32),
+    )
+    arr = jnp.array([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=jnp.int32)
+    mask = jnp.array([False, True, False, True])
+
+    (c_dc, c_arr), cnt = jax.jit(lambda p, m: xnp.compact(p, m))((dc, arr), mask)
+    assert int(cnt) == 2
+    assert jnp.array_equal(c_dc.id[:2], jnp.array([20, 40], dtype=jnp.uint32))
+    assert jnp.array_equal(c_arr, jnp.array([[3, 4], [7, 8], [0, 0], [0, 0]], dtype=jnp.int32))
+
+    fill_single = SimpleData(
+        id=jnp.array(77, dtype=jnp.uint32), value=jnp.array(-5.0, dtype=jnp.float32)
+    )
+    # Partial None fill_value selects array default (0) while filling Xtructurable with SINGLE.
+    out_dict, cnt2 = xnp.compact(
+        {"dc": dc, "arr": arr},
+        mask,
+        size=3,
+        fill_value={"dc": fill_single, "arr": None},
+    )
+    assert int(cnt2) == 2
+    assert jnp.array_equal(out_dict["dc"].id, jnp.array([20, 40, 77], dtype=jnp.uint32))
+    assert jnp.array_equal(out_dict["arr"], jnp.array([[3, 4], [7, 8], [0, 0]], dtype=jnp.int32))
+
+    with pytest.raises(ValueError):
+        xnp.compact((dc, arr), mask, fill_value=fill_single)
+    with pytest.raises(ValueError):
+        xnp.compact((), mask)
