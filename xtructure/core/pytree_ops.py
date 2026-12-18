@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import reduce
 from typing import Any
 
 import jax
@@ -253,6 +254,77 @@ def parse_item_spec(spec: Any, *, op_name: str = "spec") -> ItemSpec:
                 f"got {leaf!r}."
             )
     return ItemSpec(leaves=tuple(parsed_leaves), treedef=treedef)
+
+
+def infer_batch_shape_from_spec(
+    data: Any,
+    spec: ItemSpec,
+    *,
+    op_name: str,
+) -> tuple[int, ...]:
+    """Validate ``data`` against ``spec`` and return its shared batch shape."""
+    leaves, treedef = jax.tree_util.tree_flatten(data, is_leaf=is_payload_leaf)
+    if treedef != spec.treedef:
+        raise TypeError(
+            f"`{op_name}` input structure {treedef} must match key_spec structure {spec.treedef}."
+        )
+
+    batch_shape: tuple[int, ...] | None = None
+    for leaf, spec_leaf in zip(leaves, spec.leaves):
+        if leaf is None:
+            raise TypeError(f"`{op_name}` does not support `None` payload leaves.")
+        if isinstance(spec_leaf, ArraySpec):
+            arr = jnp.asarray(leaf)
+            if arr.dtype != spec_leaf.dtype:
+                raise TypeError(
+                    f"`{op_name}` array leaf dtype {arr.dtype} must match spec dtype {spec_leaf.dtype}."
+                )
+            item_ndim = len(spec_leaf.shape)
+            if arr.ndim < item_ndim or (
+                item_ndim > 0 and arr.shape[-item_ndim:] != spec_leaf.shape
+            ):
+                raise ValueError(
+                    f"`{op_name}` array leaf shape {arr.shape} must end with item shape "
+                    f"{spec_leaf.shape}."
+                )
+            leaf_batch = arr.shape if item_ndim == 0 else arr.shape[:-item_ndim]
+        else:
+            if not isinstance(leaf, spec_leaf):
+                raise TypeError(
+                    f"`{op_name}` leaf {type(leaf).__name__} must match spec class "
+                    f"{spec_leaf.__name__}."
+                )
+            leaf_batch = () if leaf.structured_type == StructuredType.SINGLE else leaf.shape
+
+        if batch_shape is None:
+            batch_shape = leaf_batch
+        elif leaf_batch != batch_shape:
+            raise ValueError(
+                f"`{op_name}` input batch shape mismatch across leaves: "
+                f"{batch_shape} vs {leaf_batch}."
+            )
+    assert batch_shape is not None
+    return batch_shape
+
+
+def tree_equal_single(a: Any, b: Any, *, op_name: str = "equality") -> jax.Array:
+    """Compare two single items leaf-wise under ``is_payload_leaf`` and reduce with AND."""
+    leaves_a, treedef_a = jax.tree_util.tree_flatten(a, is_leaf=is_payload_leaf)
+    leaves_b, treedef_b = jax.tree_util.tree_flatten(b, is_leaf=is_payload_leaf)
+    if treedef_a != treedef_b:
+        raise TypeError(f"`{op_name}` structures must match: {treedef_a} vs {treedef_b}.")
+    if not leaves_a:
+        raise ValueError(f"`{op_name}` requires non-empty PyTrees.")
+
+    eq_leaves: list[jax.Array] = []
+    for leaf_a, leaf_b in zip(leaves_a, leaves_b):
+        if leaf_a is None or leaf_b is None:
+            raise TypeError(f"`{op_name}` does not support `None` payload leaves.")
+        if isinstance(leaf_a, Xtructurable):
+            eq_leaves.append(jnp.asarray(leaf_a == leaf_b, dtype=jnp.bool_))
+        else:
+            eq_leaves.append(jnp.all(jnp.asarray(leaf_a) == jnp.asarray(leaf_b)))
+    return reduce(jnp.logical_and, eq_leaves)
 
 
 def tree_index(tree: Any, index: Any) -> Any:

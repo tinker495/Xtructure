@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
+from typing import Any
 
 import chex
 import jax
@@ -12,7 +13,7 @@ import numpy as np
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.protocol import Xtructurable
+from ..core.pytree_ops import ItemSpec, parse_item_spec
 from .insert import (
     _hashtable_insert_jit,
     _hashtable_parallel_insert_jit,
@@ -32,7 +33,7 @@ from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 @partial(jax.jit, static_argnums=(0, 1, 2, 3, 4, 5))
 def _hashtable_build_jit(
-    dataclass: type[Xtructurable],
+    key_spec: ItemSpec,
     seed: int,
     capacity: int,
     bucket_size: int = 2,
@@ -51,7 +52,7 @@ def _hashtable_build_jit(
     if max_probes is None:
         max_probes = _capacity * bucket_size
 
-    table = dataclass.default(((_capacity + 1) * bucket_size,))
+    table = key_spec.allocate(((_capacity + 1) * bucket_size,))
     bucket_fill_levels = jnp.zeros((_capacity + 1,), dtype=SIZE_DTYPE)
     fingerprints = jnp.zeros(((_capacity + 1) * bucket_size,), dtype=jnp.uint32)
     return HashTable(
@@ -64,12 +65,13 @@ def _hashtable_build_jit(
         bucket_fill_levels=bucket_fill_levels,
         fingerprints=fingerprints,
         max_probes=int(max_probes),
+        key_spec=key_spec,
     )
 
 
 @base_dataclass(
     frozen=True,
-    static_fields=("seed", "capacity", "_capacity", "bucket_size", "max_probes"),
+    static_fields=("seed", "capacity", "_capacity", "bucket_size", "max_probes", "key_spec"),
 )
 class HashTable:
     """
@@ -83,14 +85,15 @@ class HashTable:
     _capacity: int
     bucket_size: int
     size: jax.Array
-    table: Xtructurable
+    table: Any
     bucket_fill_levels: chex.Array
     fingerprints: chex.Array
     max_probes: int
+    key_spec: ItemSpec
 
     @staticmethod
     def build(
-        dataclass: type[Xtructurable],
+        dataclass: Any,
         seed: int,
         capacity: int,
         bucket_size: int = 8,
@@ -100,19 +103,20 @@ class HashTable:
         """
         Initialize a new hash table backed by JAX-friendly storage.
         """
+        key_spec = parse_item_spec(dataclass, op_name="HashTable.build")
         return _hashtable_build_jit(
-            dataclass, seed, capacity, bucket_size, hash_size_multiplier, max_probes
+            key_spec, seed, capacity, bucket_size, hash_size_multiplier, max_probes
         )
 
-    def lookup_bucket(self, input: Xtructurable) -> tuple[BucketIdx, jax.Array, jax.Array]:
+    def lookup_bucket(self, input: Any) -> tuple[BucketIdx, jax.Array, jax.Array]:
         return _hashtable_lookup_bucket_jit(self, input)
 
-    def lookup(self, input: Xtructurable) -> tuple[HashIdx, jax.Array]:
+    def lookup(self, input: Any) -> tuple[HashIdx, jax.Array]:
         return _hashtable_lookup_jit(self, input)
 
     def lookup_parallel(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = True,
         probe: HashTableProbe | None = None,
         *,
@@ -138,7 +142,7 @@ class HashTable:
 
     def lookup_parallel_with_probe(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = True,
         probe: HashTableProbe | None = None,
         *,
@@ -160,7 +164,7 @@ class HashTable:
         )
 
     def resolve_parallel(
-        self, inputs: Xtructurable, filled: jax.Array
+        self, inputs: Any, filled: jax.Array
     ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
         """Look up active rows and retain the resolved slots for a later insertion.
 
@@ -170,7 +174,7 @@ class HashTable:
         return _resolve_parallel_jit(self, inputs, filled)
 
     def parallel_insert_resolved(
-        self, inputs: Xtructurable, slots: ResolvedHashSlots, filled: jax.Array
+        self, inputs: Any, slots: ResolvedHashSlots, filled: jax.Array
     ) -> tuple["HashTable", jax.Array, jax.Array, HashIdx]:
         """Insert unique selected rows using slots from resolve_parallel on this snapshot.
 
@@ -181,12 +185,12 @@ class HashTable:
         """
         return _parallel_insert_resolved_jit(self, inputs, slots, filled)
 
-    def insert(self, input: Xtructurable) -> tuple["HashTable", jax.Array, HashIdx]:
+    def insert(self, input: Any) -> tuple["HashTable", jax.Array, HashIdx]:
         return _hashtable_insert_jit(self, input)
 
     def parallel_insert(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = None,
         unique_key: chex.Array | None = None,
         probe: HashTableProbe | None = None,
@@ -212,10 +216,10 @@ class HashTable:
             assume_unique,
         )
 
-    def __getitem__(self, idx: HashIdx) -> Xtructurable:
+    def __getitem__(self, idx: HashIdx) -> Any:
         return _hashtable_getitem_jit(self, idx)
 
-    def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Xtructurable, ...]:
+    def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Any, ...]:
         """Read host slot IDs in order, returning individual device values.
 
         Use this for a variable-length host sequence of known uint32 slots.

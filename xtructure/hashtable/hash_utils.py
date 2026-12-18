@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 
 from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.hash import hash_fast_uint32ed, hash_fast_uint32ed_batched
-from ..core.protocol import Xtructurable
+from ..core.hash import (
+    hash_batched_tree_with_uint32ed,
+    hash_fast_uint32ed,
+    hash_fast_uint32ed_batched,
+    hash_tree_with_uint32ed,
+)
 from .constants import (
     DOUBLE_HASH_SECONDARY_DELTA,
     FINGERPRINT_MIX_CONSTANT_A,
@@ -219,12 +225,12 @@ def _normalize_probe_step(step: jax.Array, modulus: int) -> jax.Array:
 
 
 def get_new_idx_byterized(
-    input: Xtructurable,
+    input: Any,
     modulus: int,
     seed: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Hash a Xtructurable and return index, step, byte representation, and fingerprint."""
-    hash_value, uint32ed = input.hash_with_uint32ed(seed)
+    """Hash an item (Xtructurable, array, or PyTree) and return index, step, words, fingerprint."""
+    hash_value, uint32ed = hash_tree_with_uint32ed(input, seed)
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
     secondary_hash = hash_fast_uint32ed(uint32ed, secondary_seed)
@@ -236,22 +242,14 @@ def get_new_idx_byterized(
 
 
 def get_new_idx_byterized_batched(
-    inputs: Xtructurable,
+    inputs: Any,
     modulus: int,
     seed: int,
+    *,
+    batch_len: int | None = None,
 ) -> HashTableProbe:
-    """Batched twin of :func:`get_new_idx_byterized`.
-
-    Consumes the **Instance Layout-aware** ``.hash_with_uint32ed`` BATCHED
-    surface (returns ``((n,), (n, lanes))``) and the row-wise hash reducer to
-    avoid the per-row ``jax.vmap(get_new_idx_byterized, in_axes=(0, None, None))``
-    wrapper that BATCHED parallel insert / lookup paths previously needed.
-
-    Returns a :class:`HashTableProbe` bundling ``(index, step, uint32ed,
-    fingerprint)`` so parallel lookup and parallel insert can consume one shared
-    hash pass. This is the single canonical producer of that probe.
-    """
-    hash_value, uint32ed = inputs.hash_with_uint32ed(seed)  # ((n,), (n, lanes))
+    """Batched twin of :func:`get_new_idx_byterized` for Xtructurable or PyTree keys."""
+    hash_value, uint32ed = hash_batched_tree_with_uint32ed(inputs, batch_len, seed)
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
     secondary_hash = hash_fast_uint32ed_batched(uint32ed, secondary_seed)  # (n,)
@@ -262,15 +260,14 @@ def get_new_idx_byterized_batched(
     return HashTableProbe(index=idx, step=step, uint32ed=uint32ed, fingerprint=fingerprint)
 
 
-def _check_probe_matches_inputs(probe: HashTableProbe, inputs: Xtructurable) -> None:
+def _check_probe_matches_inputs(probe: HashTableProbe, batch_shape: tuple[int, ...]) -> None:
     """Fail fast when a supplied probe does not match the input batch.
 
     The probe must be exactly what :func:`get_new_idx_byterized_batched` would
-    have produced for ``inputs``; a mismatch means the caller threaded intermediates
+    have produced for the batch; a mismatch means the caller threaded intermediates
     from a different batch or table, which would silently corrupt results. Reject
     it at trace time rather than recomputing behind the caller's back.
     """
-    batch_shape = inputs.shape
     checks = (
         ("index", probe.index, batch_shape, SIZE_DTYPE),
         ("step", probe.step, batch_shape, SIZE_DTYPE),
