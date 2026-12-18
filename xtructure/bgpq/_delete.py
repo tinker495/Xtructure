@@ -7,8 +7,7 @@ import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.xtructure_numpy import stack as xnp_stack
-from ..core.xtructure_numpy import where as xnp_where
+from ..core.pytree_ops import tree_cast_like, tree_index, tree_stack
 from ._insert import merge_sort_split
 
 
@@ -18,7 +17,7 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
     heap = heap.replace(heap_size=jnp.where(empty, SIZE_DTYPE(0), last - SIZE_DTYPE(1)))
     inf_row = jnp.full_like(heap.key_store[0], jnp.inf)
     last_key = jnp.where(empty, inf_row, heap.key_store[last])
-    last_val = heap.val_store[last]
+    last_val = tree_index(heap.val_store, last)
     # Read the tail before clearing its row so XLA need not copy the store.
     last_key, last_val, heap = jax.lax.optimization_barrier((last_key, last_val, heap))
 
@@ -29,16 +28,16 @@ def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
             left = jnp.where(heap.heap_size > 0, heap.key_store[1], inf_row)
             head, head_values, child, child_values = merge_sort_split(
                 keys.astype(heap.key_store.dtype),
-                jax.tree.map(lambda v, s: v.astype(s.dtype), values, heap.val_store),
+                tree_cast_like(values, heap.val_store),
                 left,
-                heap.val_store[1],
+                tree_index(heap.val_store, 1),
             )
             key_store = jnp.stack((head, child, inf_row))
-            val_store = xnp_stack((head_values, child_values, heap.val_store[2]), axis=0)
+            val_store = tree_stack((head_values, child_values, tree_index(heap.val_store, 2)))
         else:
             # For a single live row both writes target the root. Refill it last.
             key_store = heap.key_store.at[last].set(inf_row).at[0].set(keys)
-            val_store = heap.val_store.at[0].set(values)
+            val_store = jax.tree_util.tree_map(lambda s, v: s.at[0].set(v), heap.val_store, values)
         return heap.replace(
             key_store=key_store,
             val_store=val_store,
@@ -99,16 +98,16 @@ def _sift_down(heap: Any, empty: chex.Array, static_levels: int | None):
         # Merge and swap nodes
         ky, vy, kx, vx = merge_sort_split(
             heap.key_store[left_child],
-            heap.val_store[left_child],
+            tree_index(heap.val_store, left_child),
             heap.key_store[right_child],
-            heap.val_store[right_child],
+            tree_index(heap.val_store, right_child),
         )
         kc, vc, ky, vy = merge_sort_split(
-            heap.key_store[current_node], heap.val_store[current_node], ky, vy
+            heap.key_store[current_node], tree_index(heap.val_store, current_node), ky, vy
         )
         key_indices = jnp.stack((y, current_node, x)).astype(jnp.int32)
         key_updates = jnp.stack((ky, kc, kx), axis=0)
-        val_updates = xnp_stack((vy, vc, vx), axis=0)
+        val_updates = tree_stack((vy, vc, vx), axis=0)
         if heap.branch_size <= jnp.iinfo(jnp.int32).max:
             # Drop stopped sifts instead of reading three rows to write them back.
             write_rows = jnp.where(active, key_indices, heap.branch_size)
@@ -126,8 +125,12 @@ def _sift_down(heap: Any, empty: chex.Array, static_levels: int | None):
                 key_store=heap.key_store.at[key_indices].set(
                     jnp.where(active, key_updates, heap.key_store[key_indices])
                 ),
-                val_store=heap.val_store.at[key_indices].set(
-                    xnp_where(active, val_updates, heap.val_store[key_indices])
+                val_store=jax.tree_util.tree_map(
+                    lambda store, updates: store.at[key_indices].set(
+                        jnp.where(active, updates, store[key_indices])
+                    ),
+                    heap.val_store,
+                    val_updates,
                 ),
             )
 
@@ -156,7 +159,7 @@ def _bgpq_delete_mins_jit(heap: Any):
     # Materialize the root row before the in-place sift-down: without the barrier XLA may
     # schedule these reads after the store's dynamic-update-slice and copy the whole store.
     min_keys, min_values, heap = jax.lax.optimization_barrier(
-        (heap.key_store[0], heap.val_store[0], heap)
+        (heap.key_store[0], tree_index(heap.val_store, 0), heap)
     )
     heap = _bgpq_delete_heapify_internal(heap, heap.heap_size == 0)
     return heap, min_keys, min_values

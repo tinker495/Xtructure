@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jnp
+import pytest
 
 from tests.testdata import HeapValueABC
 from xtructure import BGPQ
@@ -110,3 +111,112 @@ def test_bgpq_full_buffer_overflow_preserves_tail_inf():
     assert heap.buffer_size == 0
     assert heap.size == 8
     assert jnp.all(jnp.isinf(heap.key_buffer))
+
+
+def test_bgpq_pytree_and_array_values():
+    # Author: tinker495. Verify BGPQ supports single jax.ShapeDtypeStruct and mixed
+    # dict/tuple PyTree value specs across build, batch padding, insert variants, and delete_mins.
+    batch_size = 4
+
+    # 1. Single ShapeDtypeStruct array payload
+    arr_spec = jax.ShapeDtypeStruct((2,), jnp.int32)
+    arr_heap = BGPQ.build(16, batch_size, arr_spec)
+    assert arr_heap.val_store.shape == (4, batch_size, 2)
+    assert arr_heap.val_buffer.shape == (batch_size, 2)
+
+    k1, v1 = BGPQ.make_batched(
+        jnp.array([4.0, 1.0, 3.0], dtype=jnp.float32),
+        jnp.array([[40, 41], [10, 11], [30, 31]], dtype=jnp.int32),
+        batch_size,
+    )
+    arr_heap = arr_heap.insert(k1, v1)
+    k2, v2 = arr_heap.make_batched_like(
+        jnp.array([2.0, 5.0], dtype=jnp.float32),
+        jnp.array([[20, 21], [50, 51]], dtype=jnp.int32),
+    )
+    arr_heap = arr_heap.insert_sorted_masked(
+        k2, v2, jnp.array([True, False, False, False], dtype=jnp.bool_)
+    )
+    arr_heap, min_k, min_v = arr_heap.delete_mins()
+    assert jnp.array_equal(min_k, jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32))
+    assert jnp.array_equal(
+        min_v, jnp.array([[10, 11], [20, 21], [30, 31], [40, 41]], dtype=jnp.int32)
+    )
+
+    # 2. Mixed dict/tuple PyTree combining Xtructurable and ShapeDtypeStruct leaves
+    mixed_spec = {
+        "item": HeapValueABC,
+        "meta": (
+            jax.ShapeDtypeStruct((), jnp.int32),
+            jax.ShapeDtypeStruct((2,), jnp.float32),
+        ),
+    }
+    mixed_heap = BGPQ.build(12, batch_size, mixed_spec)
+    assert mixed_heap.branch_size == 3
+
+    items = HeapValueABC.default((batch_size,)).replace(a=jnp.array([9, 2, 7, 5], dtype=jnp.uint8))
+    payload = {
+        "item": items,
+        "meta": (
+            jnp.array([90, 20, 70, 50], dtype=jnp.int32),
+            jnp.array([[9.0, 0.1], [2.0, 0.2], [7.0, 0.3], [5.0, 0.4]], dtype=jnp.float32),
+        ),
+    }
+    keys = jnp.array([9.0, 2.0, 7.0, 5.0], dtype=jnp.float32)
+    mixed_heap = mixed_heap.insert(keys, payload)
+
+    sorted_keys = jnp.array([1.0, 6.0, 8.0, 10.0], dtype=jnp.float32)
+    sorted_payload = {
+        "item": HeapValueABC.default((batch_size,)).replace(
+            a=jnp.array([1, 6, 8, 10], dtype=jnp.uint8)
+        ),
+        "meta": (
+            jnp.array([10, 60, 80, 100], dtype=jnp.int32),
+            jnp.array([[1.0, 1.1], [6.0, 1.2], [8.0, 1.3], [10.0, 1.4]], dtype=jnp.float32),
+        ),
+    }
+    mixed_heap = mixed_heap.insert_rows(
+        jnp.stack([sorted_keys, sorted_keys]),
+        jax.tree_util.tree_map(lambda x: jnp.stack([x, x]), sorted_payload),
+        jnp.array(1, dtype=jnp.int32),
+    )
+    mixed_heap, out_k, out_v = mixed_heap.delete_mins()
+    assert jnp.array_equal(out_k, jnp.array([1.0, 2.0, 5.0, 6.0], dtype=jnp.float32))
+    assert jnp.array_equal(out_v["item"].a, jnp.array([1, 2, 5, 6], dtype=jnp.uint8))
+    assert jnp.array_equal(out_v["meta"][0], jnp.array([10, 20, 50, 60], dtype=jnp.int32))
+    assert jnp.allclose(
+        out_v["meta"][1],
+        jnp.array([[1.0, 1.1], [2.0, 0.2], [5.0, 0.4], [6.0, 1.2]], dtype=jnp.float32),
+    )
+
+    # 3. Direct coverage of insert_sorted, insert_sorted_rows, merge_buffer, and tie ordering
+    tie_heap = BGPQ.build(16, batch_size, jax.ShapeDtypeStruct((), jnp.int32))
+    tie_heap = tie_heap.insert_sorted(
+        jnp.array([2.0, 2.0, jnp.inf, jnp.inf], dtype=jnp.float32),
+        jnp.array([101, 102, 0, 0], dtype=jnp.int32),
+    )
+    tie_heap = tie_heap.insert_sorted_rows(
+        jnp.array([[1.0, 2.0, 3.0, jnp.inf]], dtype=jnp.float32),
+        jnp.array([[201, 202, 203, 0]], dtype=jnp.int32),
+        jnp.array(1, dtype=jnp.int32),
+    )
+    merged_heap, mb_k, mb_v, mb_overflow = tie_heap.merge_buffer(
+        jnp.array([2.0, jnp.inf, jnp.inf, jnp.inf], dtype=jnp.float32),
+        jnp.array([301, 0, 0, 0], dtype=jnp.int32),
+    )
+    assert not bool(mb_overflow)
+    assert jnp.isinf(mb_k[0])
+    assert int(mb_v[0]) == 0
+    assert int(merged_heap.buffer_size) == 2
+    tie_heap, tk, tv = tie_heap.delete_mins()
+    assert jnp.array_equal(tk, jnp.array([1.0, 2.0, 2.0, 2.0], dtype=jnp.float32))
+    assert jnp.array_equal(tv, jnp.array([201, 101, 102, 202], dtype=jnp.int32))
+
+    with pytest.raises(ValueError, match="non-empty"):
+        BGPQ.build(8, batch_size, {})
+    with pytest.raises(ValueError, match="non-empty"):
+        BGPQ.build(8, batch_size, {"a": HeapValueABC, "b": {}})
+    with pytest.raises(ValueError, match="non-negative"):
+        BGPQ.build(8, batch_size, jax.ShapeDtypeStruct((-1,), jnp.float32))
+    with pytest.raises(TypeError, match="Xtructurable subclasses or jax.ShapeDtypeStruct"):
+        BGPQ.build(8, batch_size, (HeapValueABC, None))

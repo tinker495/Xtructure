@@ -82,12 +82,12 @@ else:
 *   **`BGPQ.build(total_size, batch_size, value_class, key_dtype=jnp.float32)`**:
     *   `total_size`: Desired maximum capacity. The actual `max_size` of the queue might be slightly larger to be an exact multiple of `batch_size` (calculated as `ceil(total_size / batch_size) * batch_size`).
     *   `batch_size`: The fixed size for all batch operations. Choosing `batch_size % 128 == 0` aligns GPU warpgroups and TPU 128-lane vector registers so buffer merges operate on aligned `2 * batch_size` blocks.
-    *   `value_class`: The *class* of your custom `Xtructurable` subclass used for storing values in the queue. This class must have a `.default()` method.
+    *   `value_class`: Specification for values stored in the queue — a custom `Xtructurable` subclass, a `jax.ShapeDtypeStruct` (per-item shape/dtype), or an arbitrary non-empty PyTree of both. `Xtructurable` leaves are initialized via `.default()` and array leaves via `jnp.zeros`.
     *   `key_dtype`: Dtype for keys; defaults to `jnp.float32` (native 32-bit VPU arithmetic, exact integer representation up to `2^24`, and SparseCore 32-bit compatibility). Callers targeting tighter GPU bandwidth may pass `jnp.float16` explicitly. Public insert and merge entry points cast incoming keys to `key_dtype` so internal stores and buffers remain dtype-consistent.
 *   **`BGPQ.make_batched(keys, values, batch_size)`**: (Static method)
     *   A crucial helper to prepare data for `BGPQ.insert()`. It takes a chunk of keys and corresponding values and pads them to the required `batch_size`.
     *   Keys are padded with `jnp.inf`.
-    *   Values are padded using `value_class.default()` for the padding portion.
+    *   Values are padded per leaf (`default()` for `Xtructurable` leaves and zeros for array leaves).
     *   Returns `batched_keys, batched_values`.
 *   **`heap.make_batched_like(keys, values)`**: (Instance method)
     *   Same behavior as `BGPQ.make_batched`, but uses `heap.batch_size` (a `static_fields` config) instead of requiring `batch_size` to be passed around.
