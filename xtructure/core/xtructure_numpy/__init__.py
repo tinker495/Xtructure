@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any, Iterable, Sequence, SupportsIndex, TypeVar, overload
+from typing import Any, Callable, Iterable, Sequence, SupportsIndex, TypeVar, overload
 
 import jax
 import jax.numpy as jnp
@@ -9,6 +9,9 @@ from jax.typing import ArrayLike, DTypeLike
 
 from xtructure.core.array_ops import (
     _compact_array,
+    _segment_reduce_array,
+    _segmented_scan_tree,
+    _segmented_sort_array,
     _sort_by_key_array,
     _topk_array,
     _update_array_on_condition,
@@ -19,6 +22,7 @@ from .dataclass_ops import batch_ops as _dc_batch
 from .dataclass_ops import fill_ops as _dc_fill
 from .dataclass_ops import logical_ops as _dc_logical
 from .dataclass_ops import order_ops as _dc_order
+from .dataclass_ops import segment_ops as _dc_segment
 from .dataclass_ops import shape_ops as _dc_shape
 from .dataclass_ops import unique_ops as _dc_unique
 
@@ -789,6 +793,250 @@ def topk(
     return _topk_array(keys, data, k, axis=axis, largest=largest)
 
 
+@overload
+def segment_sum(
+    data: _XtructureT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _XtructureT: ...
+
+
+@overload
+def segment_sum(
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> jax.Array: ...
+
+
+def segment_sum(
+    data: Xtructurable | ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Xtructurable | jax.Array:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment sum.
+
+    Delegates to ``jax.ops.segment_sum`` across every SoA leaf of an ``Xtructurable``
+    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_segment.segment_reduce(
+            "sum",
+            data,
+            segment_ids,
+            num_segments,
+            indices_are_sorted=indices_are_sorted,
+            bucket_size=bucket_size,
+        )
+    return _segment_reduce_array(
+        "sum",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+@overload
+def segment_min(
+    data: _XtructureT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _XtructureT: ...
+
+
+@overload
+def segment_min(
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> jax.Array: ...
+
+
+def segment_min(
+    data: Xtructurable | ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Xtructurable | jax.Array:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment min.
+
+    Delegates to ``jax.ops.segment_min`` across every SoA leaf of an ``Xtructurable``
+    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_segment.segment_reduce(
+            "min",
+            data,
+            segment_ids,
+            num_segments,
+            indices_are_sorted=indices_are_sorted,
+            bucket_size=bucket_size,
+        )
+    return _segment_reduce_array(
+        "min",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+@overload
+def segment_max(
+    data: _XtructureT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _XtructureT: ...
+
+
+@overload
+def segment_max(
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> jax.Array: ...
+
+
+def segment_max(
+    data: Xtructurable | ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> Xtructurable | jax.Array:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment max.
+
+    Delegates to ``jax.ops.segment_max`` across every SoA leaf of an ``Xtructurable``
+    dataclass (or directly on an array), dropping out-of-bounds sentinel segment IDs.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_segment.segment_reduce(
+            "max",
+            data,
+            segment_ids,
+            num_segments,
+            indices_are_sorted=indices_are_sorted,
+            bucket_size=bucket_size,
+        )
+    return _segment_reduce_array(
+        "max",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+@overload
+def segmented_scan(
+    data: _XtructureT,
+    segment_ids: ArrayLike,
+    fn: Callable[[_XtructureT, _XtructureT], _XtructureT],
+    *,
+    reverse: bool = False,
+) -> _XtructureT: ...
+
+
+@overload
+def segmented_scan(
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    fn: Callable[[jax.Array, jax.Array], jax.Array],
+    *,
+    reverse: bool = False,
+) -> jax.Array: ...
+
+
+def segmented_scan(
+    data: Xtructurable | ArrayLike,
+    segment_ids: ArrayLike,
+    fn: Callable[[Any, Any], Any],
+    *,
+    reverse: bool = False,
+) -> Xtructurable | jax.Array:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): O(log N) segmented scan.
+
+    Wraps ``jax.lax.associative_scan`` with a Blelloch head-flag operator so ``fn``
+    resets cleanly at segment boundaries for both ``Xtructurable`` and array payloads.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_segment.segmented_scan(data, segment_ids, fn, reverse=reverse)
+    data_arr = jnp.asarray(data)
+    if data_arr.ndim < 1:
+        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
+    return _segmented_scan_tree(data_arr, data_arr.shape[0], segment_ids, fn, reverse=reverse)
+
+
+@overload
+def segmented_sort(
+    keys: ArrayLike,
+    data: _XtructureT,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, _XtructureT]: ...
+
+
+@overload
+def segmented_sort(
+    keys: ArrayLike,
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, jax.Array]: ...
+
+
+def segmented_sort(
+    keys: ArrayLike,
+    data: Xtructurable | ArrayLike,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, Xtructurable] | tuple[jax.Array, jax.Array]:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): in-segment sort.
+
+    Uses two-key ``jax.lax.sort`` on ``(segment_ids, keys)`` to sort payloads inside
+    each segment without mixing elements across segment boundaries.
+    """
+    if isinstance(data, Xtructurable):
+        return _dc_segment.segmented_sort(
+            keys, data, segment_ids, descending=descending, stable=stable
+        )
+    return _segmented_sort_array(keys, data, segment_ids, descending=descending, stable=stable)
+
+
 __all__ = [
     # NumPy / jax.numpy mirrors
     "concat",
@@ -818,4 +1066,9 @@ __all__ = [
     "compact",
     "sort_by_key",
     "topk",
+    "segment_sum",
+    "segment_min",
+    "segment_max",
+    "segmented_scan",
+    "segmented_sort",
 ]

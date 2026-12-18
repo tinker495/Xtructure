@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Any, Union
+from typing import Any, Callable, Literal, Union
 
 import jax
 import jax.numpy as jnp
@@ -288,3 +288,139 @@ def _topk_array(
     top_keys, indices = _topk_indices(keys_arr, k_int, norm_axis, largest=largest)
     top_data = _gather_by_indices(data_arr, indices, norm_axis, keys_arr.ndim)
     return top_keys, top_data
+
+
+_SEGMENT_REDUCERS = {
+    "sum": jax.ops.segment_sum,
+    "min": jax.ops.segment_min,
+    "max": jax.ops.segment_max,
+}
+
+
+def _validate_segment_ids(
+    length: int, segment_ids: ArrayLike, num_segments: int | None = None
+) -> jax.Array:
+    """Validate 1D integer ``segment_ids`` matching ``length``."""
+    seg = jnp.asarray(segment_ids)
+    if seg.ndim != 1:
+        raise ValueError(f"`segment_ids` must be 1D, got shape {seg.shape}.")
+    if not jnp.issubdtype(seg.dtype, jnp.integer):
+        raise TypeError(f"`segment_ids` must have an integer dtype, got {seg.dtype}.")
+    if seg.shape[0] != length:
+        raise ValueError(
+            f"`segment_ids` length {seg.shape[0]} must match data leading length {length}."
+        )
+    if num_segments is not None:
+        if isinstance(num_segments, bool):
+            raise TypeError(f"`num_segments` must be an integer, got {num_segments!r}.")
+        num_seg_int = operator.index(num_segments)
+        if num_seg_int < 0:
+            raise ValueError(f"`num_segments` must be non-negative, got {num_seg_int}.")
+    return seg
+
+
+def _segment_reduce_array(
+    op: Literal["sum", "min", "max"],
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> jax.Array:
+    """Apply a segmented reduction (sum/min/max) along axis 0 of ``data``."""
+    reducer = _SEGMENT_REDUCERS.get(op)
+    if reducer is None:
+        raise ValueError(f"Unsupported segment reduction op {op!r}; expected sum, min, or max.")
+    data_arr = jnp.asarray(data)
+    if data_arr.ndim < 1:
+        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
+    seg = _validate_segment_ids(data_arr.shape[0], segment_ids, num_segments)
+    num_seg_int = operator.index(num_segments)
+    if num_seg_int == 0:
+        return jnp.empty((0, *data_arr.shape[1:]), dtype=data_arr.dtype)
+    return reducer(
+        data_arr,
+        seg,
+        num_segments=num_seg_int,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+def _segmented_scan_tree(
+    data: Any,
+    length: int,
+    segment_ids: ArrayLike,
+    fn: Callable[[Any, Any], Any],
+    *,
+    reverse: bool = False,
+) -> Any:
+    """Run a parallel O(log N) Blelloch head-flag segmented scan over PyTree ``data``."""
+    seg = _validate_segment_ids(length, segment_ids)
+    if length <= 1:
+        return data
+    if reverse:
+        head_flag = jnp.concatenate([seg[:-1] != seg[1:], jnp.ones((1,), dtype=jnp.bool_)])
+    else:
+        head_flag = jnp.concatenate([jnp.ones((1,), dtype=jnp.bool_), seg[1:] != seg[:-1]])
+
+    def _combine(
+        left: tuple[Any, jax.Array], right: tuple[Any, jax.Array]
+    ) -> tuple[Any, jax.Array]:
+        val_a, flag_a = left
+        val_b, flag_b = right
+        combined = fn(val_a, val_b)
+        out_val = jax.tree_util.tree_map(
+            lambda b, c: jnp.where(flag_b.reshape(flag_b.shape + (1,) * (b.ndim - 1)), b, c),
+            val_b,
+            combined,
+        )
+        return out_val, jnp.logical_or(flag_a, flag_b)
+
+    scanned, _ = jax.lax.associative_scan(_combine, (data, head_flag), axis=0, reverse=reverse)
+    return scanned
+
+
+def _segmented_sort_perm(
+    keys: ArrayLike,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute a single-pass lexicographic (segment_ids, keys) permutation."""
+    keys_arr = jnp.asarray(keys)
+    if keys_arr.ndim != 1:
+        raise ValueError(f"`keys` must be 1D for segmented_sort, got shape {keys_arr.shape}.")
+    seg = _validate_segment_ids(keys_arr.shape[0], segment_ids)
+    n = keys_arr.shape[0]
+    if n == 0:
+        return keys_arr, jnp.zeros((0,), dtype=jnp.int32)
+    sort_keys = _order_reversing_key(keys_arr) if descending else keys_arr
+    lanes = jnp.arange(n, dtype=jnp.int32)
+    _, _, perm = jax.lax.sort((seg, sort_keys, lanes), dimension=0, num_keys=2, is_stable=stable)
+    sorted_keys = jnp.take(keys_arr, perm, axis=0)
+    return sorted_keys, perm
+
+
+def _segmented_sort_array(
+    keys: ArrayLike,
+    data: ArrayLike,
+    segment_ids: ArrayLike,
+    *,
+    descending: bool = False,
+    stable: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Sort 1D ``keys`` and leading-axis ``data`` within each segment."""
+    data_arr = jnp.asarray(data)
+    if data_arr.ndim < 1:
+        raise ValueError(f"`data` must be at least 1D, got shape {data_arr.shape}.")
+    sorted_keys, perm = _segmented_sort_perm(
+        keys, segment_ids, descending=descending, stable=stable
+    )
+    if data_arr.shape[0] != sorted_keys.shape[0]:
+        raise ValueError(
+            f"`data` leading length {data_arr.shape[0]} must match `keys` length {sorted_keys.shape[0]}."
+        )
+    return sorted_keys, jnp.take(data_arr, perm, axis=0)
