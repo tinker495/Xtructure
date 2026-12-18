@@ -308,12 +308,12 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 
 ### **`xnp.compact(data, mask, *, size=None, fill_value=None)`**
 *   Xtructure extension (unlike `np.compress` or boolean indexing, returns `(compacted, count)` with a static JIT-safe output length `size or len(data)` padded at the tail).
-*   Preserves the relative order of entries where `mask` is `True` along axis 0, and returns `count = min(sum(mask), out_size)`.
-*   Tail entries are filled with `data.default()` (or explicit `SINGLE` `fill_value`) for `Xtructurable`, and `fill_value` (default `0`) for arrays.
+*   Accepts an `Xtructurable` dataclass, an array, or a multi-payload PyTree mixing both, computing `(dst, count)` once and preserving the relative order of entries where `mask` is `True` along axis 0 (`count = min(sum(mask), out_size)`).
+*   Tail entries are filled with `data.default()` (or explicit `SINGLE` `fill_value`) for `Xtructurable`, `fill_value` (default `0`) for arrays, or a matching `fill_value` PyTree (with `None` leaves selecting per-leaf defaults).
 
 ### **`xnp.sort_by_key(keys, data, *, axis=0, descending=False, stable=True)`**
-*   Xtructure extension (generalizes `jax.lax.sort_key_val` across multi-leaf `Xtructurable` dataclasses and multi-axis batches).
-*   Computes one sorting permutation of `keys` along the batch `axis` (with negative `axis` normalized against batch `ndim`) and applies it uniformly to every SoA leaf.
+*   Xtructure extension (generalizes `jax.lax.sort_key_val` across multi-leaf `Xtructurable` dataclasses, arrays, multi-axis batches, and multi-payload PyTrees).
+*   Runs a single `jax.lax.sort` pass to obtain `(sorted_keys, perm)` directly without re-gathering keys (with negative `axis` normalized against batch `ndim`), then gathers every leaf once.
 
 ### **`xnp.topk(keys, data, k, *, axis=-1, largest=True)`**
 *   Xtructure extension (generalizes `jax.lax.top_k` across multi-leaf `Xtructurable` dataclasses and trailing array axes).

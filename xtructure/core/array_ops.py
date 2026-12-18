@@ -167,6 +167,20 @@ def _compact_positions(mask: ArrayLike, out_size: int) -> tuple[jax.Array, jax.A
     return dst, count
 
 
+def _compact_array_with_dst(
+    data_arr: jax.Array,
+    dst: jax.Array,
+    out_size: int,
+    fill_value: Any = None,
+) -> jax.Array:
+    """Compact one array along axis 0 using precomputed scatter destinations ``dst``."""
+    fv = jnp.asarray(0 if fill_value is None else fill_value, dtype=data_arr.dtype)
+    out = jnp.broadcast_to(fv, (out_size, *data_arr.shape[1:])).astype(data_arr.dtype)
+    if data_arr.shape[0] > 0 and out_size > 0:
+        out = out.at[dst].set(data_arr, unique_indices=True, mode="drop")
+    return out
+
+
 def _compact_array(
     data: ArrayLike,
     mask: ArrayLike,
@@ -192,11 +206,37 @@ def _compact_array(
     else:
         out_size = data_arr.shape[0]
     dst, count = _compact_positions(mask_arr, out_size)
-    fv = jnp.asarray(0 if fill_value is None else fill_value, dtype=data_arr.dtype)
-    out = jnp.broadcast_to(fv, (out_size, *data_arr.shape[1:])).astype(data_arr.dtype)
-    if data_arr.shape[0] > 0 and out_size > 0:
-        out = out.at[dst].set(data_arr, unique_indices=True, mode="drop")
-    return out, count
+    return _compact_array_with_dst(data_arr, dst, out_size, fill_value=fill_value), count
+
+
+def _sort_keys_with_perm(
+    keys_arr: jax.Array,
+    norm_axis: int,
+    *,
+    descending: bool,
+    stable: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Sort ``keys_arr`` along ``norm_axis`` once via ``jax.lax.sort`` returning ``(sorted_keys, perm)``."""
+    n = keys_arr.shape[norm_axis]
+    if n == 0:
+        return keys_arr, jnp.zeros(keys_arr.shape, dtype=jnp.int32)
+    idx_shape = [1] * keys_arr.ndim
+    idx_shape[norm_axis] = n
+    idx = jnp.broadcast_to(jnp.arange(n, dtype=jnp.int32).reshape(idx_shape), keys_arr.shape)
+    if descending:
+        rev_keys = jax.lax.rev(keys_arr, dimensions=[norm_axis])
+        rev_idx = jax.lax.rev(idx, dimensions=[norm_axis])
+        sorted_rev_keys, sorted_rev_idx = jax.lax.sort(
+            (rev_keys, rev_idx), dimension=norm_axis, is_stable=stable, num_keys=1
+        )
+        return (
+            jax.lax.rev(sorted_rev_keys, dimensions=[norm_axis]),
+            jax.lax.rev(sorted_rev_idx, dimensions=[norm_axis]),
+        )
+    sorted_keys, perm = jax.lax.sort(
+        (keys_arr, idx), dimension=norm_axis, is_stable=stable, num_keys=1
+    )
+    return sorted_keys, perm
 
 
 def _gather_by_indices(
@@ -249,8 +289,9 @@ def _sort_by_key_array(
     norm_axis = _normalize_axis(axis, keys_arr.ndim)
     if keys_arr.shape[norm_axis] == 0:
         return keys_arr, data_arr
-    perm = jnp.argsort(keys_arr, axis=norm_axis, stable=stable, descending=descending)
-    sorted_keys = jnp.take_along_axis(keys_arr, perm, axis=norm_axis)
+    sorted_keys, perm = _sort_keys_with_perm(
+        keys_arr, norm_axis, descending=descending, stable=stable
+    )
     sorted_data = _gather_by_indices(data_arr, perm, norm_axis, keys_arr.ndim)
     return sorted_keys, sorted_data
 
