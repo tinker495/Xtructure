@@ -21,7 +21,8 @@ from xtructure import xtructure_numpy as xnp
 #   expand_dims, squeeze, repeat, split, zeros_like, ones_like, full_like
 # Xtructure extensions (no direct numpy / jax.numpy counterpart):
 #   where_no_broadcast, unique_mask, update_on_condition,
-#   compact, sort_by_key, topk
+#   compact, sort_by_key, topk,
+#   segment_sum, segment_min, segment_max, segmented_scan, segmented_sort
 
 
 # Define example data structures
@@ -317,6 +318,18 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 ### **`xnp.topk(keys, data, k, *, axis=-1, largest=True)`**
 *   Xtructure extension (generalizes `jax.lax.top_k` across multi-leaf `Xtructurable` dataclasses and trailing array axes).
 *   Extracts top-`k` indices once along the batch `axis` (handling `largest=False` via overflow-free `DTypeKind` order reversal on `int`/`uint`/`bool`/`float`) and gathers exact values from `keys` and `data`.
+
+### **`xnp.segment_sum` / `xnp.segment_min` / `xnp.segment_max(data, segment_ids, num_segments, ...)`**
+*   Xtructure extension (built on `jax.ops.segment_sum`, `jax.ops.segment_min`, and `jax.ops.segment_max`; no direct `numpy` counterpart).
+*   Applies segmented reductions leaf-wise across an `Xtructurable` dataclass or directly to an array, dropping out-of-bounds sentinel `segment_ids` (`< 0` or `>= num_segments`) and filling empty segments with each op's standard identity.
+
+### **`xnp.segmented_scan(data, segment_ids, fn, *, reverse=False)`**
+*   Xtructure extension (built on `jax.lax.associative_scan`; no direct `numpy` counterpart).
+*   Runs an `O(log N)` parallel prefix scan using a Blelloch head-flag associative wrapper so `fn` resets at segment boundaries without cross-segment bleed, supporting both `reverse=False` and `reverse=True`.
+
+### **`xnp.segmented_sort(keys, data, segment_ids, *, descending=False, stable=True)`**
+*   Xtructure extension (built on 2-key `jax.lax.sort`; no direct `numpy` counterpart).
+*   Computes one lexicographic `(segment_ids, keys)` permutation along axis 0 and gathers all `data` leaves once, keeping segments strictly separated and supporting overflow-safe descending keys.
 
 ## Import Options
 
