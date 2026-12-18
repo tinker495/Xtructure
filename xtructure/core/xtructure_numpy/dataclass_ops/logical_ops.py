@@ -6,6 +6,7 @@ from typing import Any, TypeVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.typing import ArrayLike
 
 from xtructure.core.array_ops import (
@@ -15,6 +16,8 @@ from xtructure.core.array_ops import (
 )
 from xtructure.core.pytree_ops import (
     flatten_payload,
+    has_uniform_leaf_dtype,
+    rectangular_scalar_shape,
     require_non_empty_payload,
     resolve_paired_or_scalar_arg,
 )
@@ -90,8 +93,31 @@ def where_no_broadcast(
     y: _TreeT,
 ) -> _TreeT:
     """Apply a strict where across dataclasses, arrays, or matching PyTrees without broadcasting."""
-    x_leaves, x_treedef = require_non_empty_payload(x, "where_no_broadcast")
-    y_leaves, y_treedef = flatten_payload(y)
+    x_rect = rectangular_scalar_shape(x, allow_0d_arrays=True)
+    y_rect = rectangular_scalar_shape(y, allow_0d_arrays=True)
+    coerce_0d_xy = False
+    if (
+        x_rect is not None
+        and x_rect == y_rect
+        and has_uniform_leaf_dtype(x)
+        and has_uniform_leaf_dtype(y)
+    ):
+        if rectangular_scalar_shape(x, allow_0d_arrays=False) is not None:
+            coerce_0d_xy = True
+        elif isinstance(condition, (jax.Array, np.ndarray)) and condition.shape == x_rect:
+            coerce_0d_xy = True
+        elif (
+            isinstance(x, list)
+            and isinstance(y, list)
+            and isinstance(condition, list)
+            and rectangular_scalar_shape(condition, allow_0d_arrays=True) == x_rect
+        ):
+            coerce_0d_xy = True
+
+    x_leaves, x_treedef = require_non_empty_payload(
+        x, "where_no_broadcast", allow_0d_arrays=coerce_0d_xy
+    )
+    y_leaves, y_treedef = flatten_payload(y, allow_0d_arrays=coerce_0d_xy)
     if x_treedef != y_treedef:
         raise TypeError("`x` and `y` must share the same tree structure for where_no_broadcast.")
 

@@ -20,41 +20,53 @@ def is_payload_leaf(node: Any) -> bool:
     return node is None or isinstance(node, Xtructurable)
 
 
-def _is_scalar_item(node: Any) -> bool:
-    return (
-        node is not None
-        and not isinstance(
-            node, (Xtructurable, jax.Array, np.ndarray, list, tuple, dict, str, bytes)
-        )
-        and isinstance(node, (bool, int, float, complex, np.generic))
-    )
+def _is_scalar_item(node: Any, *, allow_0d_arrays: bool = True) -> bool:
+    if isinstance(node, (bool, int, float, complex, np.generic)):
+        return True
+    if allow_0d_arrays and isinstance(node, (jax.Array, np.ndarray)):
+        return node.ndim == 0
+    return False
 
 
-def _rectangular_scalar_shape(node: Any) -> tuple[int, ...] | None:
+def rectangular_scalar_shape(node: Any, *, allow_0d_arrays: bool = True) -> tuple[int, ...] | None:
     """Return the shape if ``node`` is a non-empty rectangular nested sequence of scalars."""
     if not isinstance(node, (list, tuple)) or not node:
         return None
     first = node[0]
-    if _is_scalar_item(first):
-        if all(_is_scalar_item(item) for item in node[1:]):
+    if _is_scalar_item(first, allow_0d_arrays=allow_0d_arrays):
+        if all(_is_scalar_item(item, allow_0d_arrays=allow_0d_arrays) for item in node[1:]):
             return (len(node),)
         return None
-    sub_shape = _rectangular_scalar_shape(first)
+    sub_shape = rectangular_scalar_shape(first, allow_0d_arrays=allow_0d_arrays)
     if sub_shape is None:
         return None
     for item in node[1:]:
-        if _rectangular_scalar_shape(item) != sub_shape:
+        if rectangular_scalar_shape(item, allow_0d_arrays=allow_0d_arrays) != sub_shape:
             return None
     return (len(node), *sub_shape)
 
 
-def flatten_payload(data: Any) -> tuple[list[Any], jax.tree_util.PyTreeDef]:
+def has_uniform_leaf_dtype(node: Any) -> bool:
+    """Return ``True`` if all array/numpy leaves of ``node`` share a single dtype."""
+    dtypes = {
+        leaf.dtype
+        for leaf in jax.tree_util.tree_leaves(node)
+        if isinstance(leaf, (jax.Array, np.ndarray, np.generic))
+    }
+    return len(dtypes) <= 1
+
+
+def flatten_payload(
+    data: Any,
+    *,
+    allow_0d_arrays: bool = True,
+) -> tuple[list[Any], jax.tree_util.PyTreeDef]:
     """Flatten ``data`` while preserving ``Xtructurable``, ``None``, and rectangular scalar sequences."""
     if isinstance(data, Xtructurable):
         return jax.tree_util.tree_flatten(data, is_leaf=is_payload_leaf)
     if isinstance(data, (jax.Array, np.ndarray)):
         return jax.tree_util.tree_flatten(jnp.asarray(data))
-    if _rectangular_scalar_shape(data) is not None:
+    if rectangular_scalar_shape(data, allow_0d_arrays=allow_0d_arrays) is not None:
         return jax.tree_util.tree_flatten(jnp.asarray(data))
     return jax.tree_util.tree_flatten(data, is_leaf=is_payload_leaf)
 
@@ -62,9 +74,11 @@ def flatten_payload(data: Any) -> tuple[list[Any], jax.tree_util.PyTreeDef]:
 def require_non_empty_payload(
     data: Any,
     op_name: str,
+    *,
+    allow_0d_arrays: bool = True,
 ) -> tuple[list[Any], jax.tree_util.PyTreeDef]:
     """Flatten ``data`` and reject empty or all-``None`` payloads."""
-    leaves, treedef = flatten_payload(data)
+    leaves, treedef = flatten_payload(data, allow_0d_arrays=allow_0d_arrays)
     if not leaves or all(leaf is None for leaf in leaves):
         raise ValueError(f"`{op_name}` requires a non-empty payload.")
     return leaves, treedef
