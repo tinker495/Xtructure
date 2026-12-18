@@ -11,6 +11,7 @@ segment boundaries, stable sorting within segments, and extreme key dtypes.
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from tests.xnp.shared_data import SimpleData, VectorData
 from xtructure import numpy as xnp
@@ -133,3 +134,115 @@ def test_segmented_sort_isolation_stability_and_extreme_dtypes():
         jnp.zeros((0,), dtype=jnp.int32),
     )
     assert ek.shape == (0,) and ed.shape == (0,)
+
+
+def test_segment_reductions_pytree_payloads():
+    # Author: tinker495. Verify xnp.segment_sum/min/max accept mixed PyTrees
+    # (Xtructurable + arrays + None) using shared segment_ids validation and
+    # preserve sentinel OOB dropping, empty-segment identities, and num_segments=0.
+    vals = jnp.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=jnp.float32)
+    seg_ids = jnp.array([0, 2, 0, 3, -1], dtype=jnp.int32)
+    dc = SimpleData(id=jnp.array([1, 2, 3, 99, 88], dtype=jnp.uint32), value=vals)
+    vec = jnp.arange(10, dtype=jnp.float32).reshape(5, 2)
+    payload = {"dc": dc, "vec": vec, "opt": None}
+
+    res_sum = jax.jit(lambda p, s: xnp.segment_sum(p, s, 3))(payload, seg_ids)
+    assert jnp.array_equal(res_sum["dc"].id, jnp.array([4, 0, 2], dtype=jnp.uint32))
+    assert jnp.array_equal(
+        res_sum["vec"], jnp.array([[4.0, 6.0], [0.0, 0.0], [2.0, 3.0]], dtype=jnp.float32)
+    )
+    assert res_sum["opt"] is None
+
+    res_min = xnp.segment_min(payload, seg_ids, 3)
+    assert jnp.array_equal(res_min["dc"].value, jnp.array([10.0, jnp.inf, 20.0], dtype=jnp.float32))
+    assert jnp.all(jnp.isinf(res_min["vec"][1]))
+
+    res_max = xnp.segment_max(payload, seg_ids, 3)
+    assert jnp.array_equal(
+        res_max["dc"].value, jnp.array([30.0, -jnp.inf, 20.0], dtype=jnp.float32)
+    )
+    assert res_max["vec"].shape == (3, 2)
+
+    empty_res = xnp.segment_sum(payload, seg_ids, 0)
+    assert empty_res["dc"].shape == (0,) and empty_res["vec"].shape == (0, 2)
+
+    with pytest.raises(ValueError):
+        xnp.segment_sum((), seg_ids, 3)
+    with pytest.raises(ValueError):
+        xnp.segment_sum((dc, jnp.zeros((4, 2), dtype=jnp.float32)), seg_ids, 3)
+
+
+def test_segmented_scan_pytree_payloads():
+    # Author: tinker495. Verify xnp.segmented_scan runs associative scans over mixed
+    # PyTrees (Xtructurable + arrays + None) in forward/reverse order and rejects mismatches.
+    seg = jnp.array([0, 0, 0, 1, 1], dtype=jnp.int32)
+    dc = SimpleData(
+        id=jnp.array([1, 2, 3, 4, 5], dtype=jnp.uint32),
+        value=jnp.array([1.0, 2.0, 3.0, 10.0, 20.0], dtype=jnp.float32),
+    )
+    weights = jnp.array([1, 10, 100, 1, 2], dtype=jnp.int32)
+    payload = (dc, weights, None)
+
+    def _combine(a, b):
+        return (
+            a[0].replace(id=a[0].id + b[0].id, value=a[0].value + b[0].value),
+            a[1] + b[1],
+            None,
+        )
+
+    fwd_dc, fwd_w, fwd_opt = jax.jit(lambda p, s: xnp.segmented_scan(p, s, _combine))(payload, seg)
+    assert jnp.array_equal(fwd_dc.id, jnp.array([1, 3, 6, 4, 9], dtype=jnp.uint32))
+    assert jnp.array_equal(fwd_w, jnp.array([1, 11, 111, 1, 3], dtype=jnp.int32))
+    assert fwd_opt is None
+
+    rev_dc, rev_w, rev_opt = xnp.segmented_scan(payload, seg, _combine, reverse=True)
+    assert jnp.array_equal(rev_dc.value, jnp.array([6.0, 5.0, 3.0, 30.0, 20.0], dtype=jnp.float32))
+    assert jnp.array_equal(rev_w, jnp.array([111, 110, 100, 3, 2], dtype=jnp.int32))
+    assert rev_opt is None
+
+    s1_dc, s1_w, _ = xnp.segmented_scan((dc[:1], weights[:1], None), seg[:1], _combine)
+    assert jnp.array_equal(s1_dc.id, dc[:1].id) and jnp.array_equal(s1_w, weights[:1])
+
+    with pytest.raises(ValueError):
+        xnp.segmented_scan((), seg, lambda a, b: a)
+    with pytest.raises(ValueError):
+        xnp.segmented_scan((dc, weights[:4]), seg, lambda a, b: a)
+
+
+def test_segmented_sort_pytree_payloads():
+    # Author: tinker495. Verify xnp.segmented_sort sorts mixed PyTrees once with a
+    # single two-key stablehlo.sort, supports ascending/descending and N=0, and validates inputs.
+    seg = jnp.array([2, 0, 2, 0, 0, 1], dtype=jnp.int32)
+    keys = jnp.array([5.0, 3.0, 5.0, 1.0, 3.0, 9.0], dtype=jnp.float32)
+    dc = SimpleData(id=jnp.array([0, 1, 2, 3, 4, 5], dtype=jnp.uint32), value=keys)
+    extra = jnp.arange(12, dtype=jnp.int32).reshape(6, 2)
+    payload = {"dc": dc, "extra": extra, "opt": None}
+
+    lowered_ir = (
+        jax.jit(lambda k, p, s: xnp.segmented_sort(k, p, s, stable=True))
+        .lower(keys, payload, seg)
+        .as_text()
+    )
+    assert lowered_ir.count('"stablehlo.sort"') == 1
+
+    sk, sp = jax.jit(lambda k, p, s: xnp.segmented_sort(k, p, s, stable=True))(keys, payload, seg)
+    assert jnp.array_equal(sk, jnp.array([1.0, 3.0, 3.0, 9.0, 5.0, 5.0], dtype=jnp.float32))
+    assert jnp.array_equal(sp["dc"].id, jnp.array([3, 1, 4, 5, 0, 2], dtype=jnp.uint32))
+    assert jnp.array_equal(sp["extra"][0], jnp.array([6, 7], dtype=jnp.int32))
+    assert sp["opt"] is None
+
+    sk_desc, sp_desc = xnp.segmented_sort(keys, payload, seg, descending=True, stable=True)
+    assert jnp.array_equal(sk_desc, jnp.array([3.0, 3.0, 1.0, 9.0, 5.0, 5.0], dtype=jnp.float32))
+    assert jnp.array_equal(sp_desc["dc"].id, jnp.array([1, 4, 3, 5, 0, 2], dtype=jnp.uint32))
+
+    ek, ep = xnp.segmented_sort(
+        jnp.zeros((0,), dtype=jnp.float32),
+        (SimpleData.default((0,)), jnp.zeros((0, 2), dtype=jnp.int32)),
+        jnp.zeros((0,), dtype=jnp.int32),
+    )
+    assert ek.shape == (0,) and ep[0].shape == (0,) and ep[1].shape == (0, 2)
+
+    with pytest.raises(ValueError):
+        xnp.segmented_sort(keys, (), seg)
+    with pytest.raises(ValueError):
+        xnp.segmented_sort(keys, (dc, jnp.zeros((5, 2), dtype=jnp.int32)), seg)

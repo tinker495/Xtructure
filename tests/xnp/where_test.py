@@ -157,3 +157,54 @@ def test_where_no_broadcast_rejects_shape_mismatch():
 
     with pytest.raises(ValueError):
         xnp.where_no_broadcast(condition, dc1, dc2)
+
+
+def test_where_no_broadcast_array_and_pytree():
+    # Author: tinker495. Verify xnp.where_no_broadcast supports plain arrays, uniform
+    # mixed PyTrees with a single shared strict condition, heterogeneous-shape PyTrees
+    # with a matching-structure condition PyTree, None passthrough, jax.jit, and rejects
+    # implicit broadcasting, dtype mismatches, and structure/type mismatches.
+    x_arr = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+    y_arr = jnp.array([10.0, 20.0, 30.0], dtype=jnp.float32)
+    cond = jnp.array([True, False, True])
+    assert jnp.array_equal(
+        xnp.where_no_broadcast(cond, x_arr, y_arr), jnp.array([1.0, 20.0, 3.0], dtype=jnp.float32)
+    )
+
+    dc1 = SimpleData(id=jnp.array([1, 2, 3], dtype=jnp.uint32), value=x_arr)
+    dc2 = SimpleData(id=jnp.array([10, 20, 30], dtype=jnp.uint32), value=y_arr)
+    tree_x = {"dc": dc1, "arr": x_arr, "opt": None}
+    tree_y = {"dc": dc2, "arr": y_arr, "opt": None}
+
+    out_shared = jax.jit(lambda c, a, b: xnp.where_no_broadcast(c, a, b))(cond, tree_x, tree_y)
+    assert jnp.array_equal(out_shared["dc"].id, jnp.array([1, 20, 3], dtype=jnp.uint32))
+    assert jnp.array_equal(out_shared["arr"], jnp.array([1.0, 20.0, 3.0], dtype=jnp.float32))
+    assert out_shared["opt"] is None
+
+    # 1D Python sequence condition also acts as a broadcast array condition for PyTrees.
+    out_seq = xnp.where_no_broadcast([True, False, True], (dc1, x_arr), (dc2, y_arr))
+    assert jnp.array_equal(out_seq[0].id, jnp.array([1, 20, 3], dtype=jnp.uint32))
+    assert jnp.array_equal(out_seq[1], jnp.array([1.0, 20.0, 3.0], dtype=jnp.float32))
+
+    mat_x = jnp.arange(6, dtype=jnp.int32).reshape(3, 2)
+    mat_y = jnp.arange(10, 16, dtype=jnp.int32).reshape(3, 2)
+    mat_cond = jnp.array([[True, False], [False, True], [True, False]])
+    hetero_out = xnp.where_no_broadcast(
+        (cond, mat_cond, None), (dc1, mat_x, None), (dc2, mat_y, None)
+    )
+    assert jnp.array_equal(hetero_out[0].id, jnp.array([1, 20, 3], dtype=jnp.uint32))
+    assert jnp.array_equal(hetero_out[1], jnp.array([[0, 11], [12, 3], [4, 15]], dtype=jnp.int32))
+    assert hetero_out[2] is None
+
+    with pytest.raises(ValueError):
+        xnp.where_no_broadcast(cond, (dc1, mat_x), (dc2, mat_y))
+    with pytest.raises(ValueError):
+        xnp.where_no_broadcast(cond, x_arr, y_arr.astype(jnp.int32))
+    with pytest.raises(ValueError):
+        xnp.where_no_broadcast(cond, (), ())
+    with pytest.raises(TypeError):
+        xnp.where_no_broadcast(cond, (dc1, mat_x), [dc2, mat_y])
+    with pytest.raises(TypeError):
+        xnp.where_no_broadcast([cond, mat_cond], (dc1, mat_x), (dc2, mat_y))
+    with pytest.raises(TypeError):
+        xnp.where_no_broadcast((cond, mat_cond, cond), (dc1, mat_x, None), (dc2, mat_y, None))

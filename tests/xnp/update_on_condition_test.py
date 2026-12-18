@@ -1,5 +1,6 @@
 """Tests covering the `xnp.update_on_condition` helper."""
 
+import jax
 import jax.numpy as jnp
 import pytest
 
@@ -305,3 +306,101 @@ def test_update_on_condition_empty_condition_noop():
 
     assert jnp.array_equal(result.id, original.id)
     assert jnp.array_equal(result.value, original.value)
+
+
+def test_update_on_condition_pytree_shared_resolution_and_values():
+    # Author: tinker495. Verify xnp.update_on_condition shares a single first-True-wins
+    # index resolution across mixed PyTrees (Xtructurable + arrays + None), supports
+    # tuple advanced indices, per-leaf or scalar values_to_set, unique_indices=True,
+    # jax.jit, and rejects mismatched structures or batch shapes.
+    dc = _make_simple_default((5,))
+    arr1 = jnp.zeros((5,), dtype=jnp.int32)
+    arr2 = jnp.zeros((5, 2), dtype=jnp.float32)
+    target = (dc, arr1, arr2, None)
+
+    indices = jnp.array([1, 1, 3, 1], dtype=jnp.int32)
+    condition = jnp.array([False, True, True, True])
+    dc_upd = SimpleData(
+        id=jnp.array([10, 20, 30, 40], dtype=jnp.uint32),
+        value=jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32),
+    )
+    arr1_upd = jnp.array([11, 22, 33, 44], dtype=jnp.int32)
+    values = (dc_upd, arr1_upd, 9.0, None)
+
+    # 4 primitive array leaves: 1 shared first-True scatter + 4 leaf scatters = 5 total.
+    dense_ir = (
+        jax.jit(lambda o, i, c, v: xnp.update_on_condition(o, i, c, v))
+        .lower(target, indices, condition, values)
+        .as_text()
+    )
+    assert dense_ir.count('"stablehlo.scatter"') == 5
+
+    res_dc, res_a1, res_a2, res_opt = jax.jit(
+        lambda o, i, c, v: xnp.update_on_condition(o, i, c, v)
+    )(target, indices, condition, values)
+    assert jnp.array_equal(res_dc.id, jnp.array([0, 20, 0, 30, 0], dtype=jnp.uint32))
+    assert jnp.array_equal(res_dc.value, jnp.array([0.0, 2.0, 0.0, 3.0, 0.0], dtype=jnp.float32))
+    assert jnp.array_equal(res_a1, jnp.array([0, 22, 0, 33, 0], dtype=jnp.int32))
+    assert jnp.array_equal(
+        res_a2,
+        jnp.array(
+            [[0.0, 0.0], [9.0, 9.0], [0.0, 0.0], [9.0, 9.0], [0.0, 0.0]],
+            dtype=jnp.float32,
+        ),
+    )
+    assert res_opt is None
+
+    # Sparse unsigned path computes argsort once across the whole PyTree.
+    big_target = (
+        _make_simple_default((32,)),
+        jnp.zeros((32,), dtype=jnp.int32),
+        jnp.zeros((32, 2), dtype=jnp.float32),
+        None,
+    )
+    sparse_idx = jnp.array([2, 2], dtype=jnp.uint32)
+    sparse_cond = jnp.array([True, True])
+    sparse_vals = (dc_upd[:2], jnp.array([7, 8], dtype=jnp.int32), 3.0, None)
+    sparse_ir = (
+        jax.jit(lambda o, i, c, v: xnp.update_on_condition(o, i, c, v))
+        .lower(big_target, sparse_idx, sparse_cond, sparse_vals)
+        .as_text()
+    )
+    assert sparse_ir.count('"stablehlo.sort"') == 1
+    assert sparse_ir.count('"stablehlo.scatter"') == 5
+
+    # Single broadcast scalar and unique_indices=True across tuple PyTree.
+    b_dc, b_a1, b_a2, _ = xnp.update_on_condition(
+        target,
+        jnp.array([0, 4], dtype=jnp.int32),
+        jnp.array([True, True]),
+        5.0,
+        unique_indices=True,
+    )
+    assert jnp.array_equal(b_dc.id, jnp.array([5, 0, 0, 0, 5], dtype=jnp.uint32))
+    assert jnp.array_equal(b_a1, jnp.array([5, 0, 0, 0, 5], dtype=jnp.int32))
+    assert jnp.array_equal(b_a2[4], jnp.array([5.0, 5.0], dtype=jnp.float32))
+
+    # Advanced tuple indexing over mixed 2D batch PyTree.
+    vec2 = VectorData.default((2, 3)).replace(position=jnp.zeros((2, 3, 3), dtype=jnp.float32))
+    grid2 = jnp.zeros((2, 3), dtype=jnp.int32)
+    u_vec2, u_grid2 = xnp.update_on_condition(
+        (vec2, grid2),
+        (jnp.array([0, 1, 0]), jnp.array([1, 2, 1])),
+        jnp.array([False, True, True]),
+        (7.0, jnp.array([10, 20, 30], dtype=jnp.int32)),
+    )
+    assert jnp.array_equal(u_vec2.position[0, 1], jnp.array([7.0, 7.0, 7.0], dtype=jnp.float32))
+    assert u_grid2[0, 1] == 30 and u_grid2[1, 2] == 20
+
+    with pytest.raises(TypeError):
+        xnp.update_on_condition(target, indices, condition, [dc_upd, arr1_upd, 9.0, None])
+    with pytest.raises(TypeError):
+        xnp.update_on_condition(
+            (arr1, arr2), indices, condition, (dc_upd, jnp.ones((4, 2), dtype=jnp.float32))
+        )
+    with pytest.raises(ValueError):
+        xnp.update_on_condition((dc, jnp.zeros((4,), dtype=jnp.int32)), indices, condition, 1.0)
+    with pytest.raises(ValueError):
+        xnp.update_on_condition((), indices, condition, 1.0)
+    with pytest.raises(ValueError):
+        xnp.update_on_condition(target, (), condition, 1.0)
