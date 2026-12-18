@@ -25,7 +25,9 @@ SANCTIONED_XTRUCTURE_SEAMS = frozenset(
     }
 )
 
-UNAPPROVED_XTRUCTURE_CHILDREN = frozenset({"core", "hashtable", "bgpq", "queue", "stack"})
+UNAPPROVED_XTRUCTURE_CHILDREN = frozenset(
+    {"core", "hashtable", "bgpq", "queue", "stack", "block_pool"}
+)
 
 XTRUCTURE_INTERNAL_STORAGE_ATTRS: frozenset[str] = frozenset(
     {
@@ -35,6 +37,8 @@ XTRUCTURE_INTERNAL_STORAGE_ATTRS: frozenset[str] = frozenset(
         "val_store",
         "bucket_fill_levels",
         "fingerprints",
+        "free_ids",
+        "allocated_mask",
     }
 )
 
