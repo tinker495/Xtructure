@@ -457,18 +457,24 @@ def measure_jax_trials(
     # Interleave GC to ensure clean state
     last_result: Any = None
     for _ in range(max(1, warmup)):
-        last_result = _invoke()
+        result = _invoke()
+        del result
         gc.collect()
 
     durations: List[float] = []
-    for _ in range(trials):
-        # Ensure clean state before measurement
+    for trial_idx in range(trials):
+        # Release any prior device result before GC and before timing starts so
+        # previous buffer deallocation is never billed to the next trial.
+        last_result = None
         gc.collect()
 
         start = time.perf_counter()
-        last_result = _invoke()
+        result = _invoke()
         end = time.perf_counter()
         durations.append(end - start)
+        if trial_idx == trials - 1:
+            last_result = result
+        del result
 
     return durations, last_result
 
@@ -512,8 +518,8 @@ def measure_python_trials(
     # Warmup
     for _ in range(max(1, warmup)):
         state = setup() if setup is not None else None
-        last_result = _run_once(state)
-        del state
+        result = _run_once(state)
+        del result, state
         gc.collect()
 
     durations: List[float] = []
@@ -524,7 +530,10 @@ def measure_python_trials(
         gc.disable()
 
     try:
-        for _ in range(trials):
+        for trial_idx in range(trials):
+            # Drop any prior trial result before GC and before timing starts so
+            # previous container deallocation is never billed to the next trial.
+            last_result = None
             # If disable_gc is True, we force GC between trials to ensure fair start
             if disable_gc:
                 if gc_was_enabled:
@@ -538,10 +547,12 @@ def measure_python_trials(
 
             state = setup() if setup is not None else None
             start = time.perf_counter()
-            last_result = _run_once(state)
+            result = _run_once(state)
             end = time.perf_counter()
             durations.append(end - start)
-            del state
+            if trial_idx == trials - 1:
+                last_result = result
+            del result, state
     finally:
         if disable_gc and gc_was_enabled:
             gc.enable()

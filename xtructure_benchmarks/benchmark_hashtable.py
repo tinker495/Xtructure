@@ -12,6 +12,7 @@ from xtructure_benchmarks.common import (
     PythonBenchmarkValue,
     build_results_envelope,
     check_system_load,
+    host_values_to_python,
     make_device_args_supplier,
     measure_jax_trials,
     measure_python_trials,
@@ -167,7 +168,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
                 extra={"duplicate_items": batch_size - distinct_keys},
             )
             stats = throughput_stats(batch_size, durations, unit="requested_keys", counts=py_counts)
-            return stats, built_dict, candidate_bulk
+            return stats, built_dict, bulk_mode
 
         for candidate_bulk in (False, True):
             stats, built_dict, _ = _python_insert_trial(candidate_bulk)
@@ -195,12 +196,15 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
             batch_size, insert_durations, unit="requested_keys", counts=jax_insert_counts
         )
 
+        # Materialize distinct Python lookup keys from prepared.host outside the timer
+        # so CPython dict.get executes structural __eq__ instead of pointer-identity short-circuiting.
+        lookup_python_keys = host_values_to_python(prepared.host)
         python_lookup_stats = benchmark_dict_lookup(
             py_dict,
             prepared.device,
             trials=trials,
             include_preprocessing=(mode == "e2e"),
-            precomputed_keys=prepared.python,
+            precomputed_keys=lookup_python_keys,
         )
 
         results["xtructure"].setdefault("insert_ops_per_sec", []).append(xtructure_insert_stats)
