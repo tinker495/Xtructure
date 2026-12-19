@@ -219,6 +219,16 @@ def validate_results_schema(results: Dict[str, Any]) -> None:
             assert isinstance(e, dict) and "median" in e and "iqr" in e, (
                 "each entry must be a number or a dict with 'median' and 'iqr'"
             )
+            if "counts" in e:
+                counts = e["counts"]
+                assert isinstance(counts, dict), "counts must be a dict"
+                for field in ("requested_items", "active_items", "actual_items"):
+                    assert field in counts and int(counts[field]) >= 0, (
+                        f"counts.{field} must be a non-negative integer"
+                    )
+                assert int(counts["active_items"]) <= int(counts["requested_items"]), (
+                    "counts.active_items cannot exceed counts.requested_items"
+                )
 
         for e in x_list:
             _validate_entry(e)
@@ -226,16 +236,72 @@ def validate_results_schema(results: Dict[str, Any]) -> None:
             _validate_entry(e)
 
 
-def _ops_stats(num_ops: int, durations: Iterable[float]) -> Dict[str, float]:
+def _ops_stats(
+    num_ops: int,
+    durations: Iterable[float],
+    *,
+    unit: Optional[str] = None,
+    counts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Compute median/IQR/P99 throughput from per-trial durations."""
+    if num_ops <= 0:
+        raise ValueError(f"Throughput denominator num_ops must be positive, got {num_ops}.")
     durations_arr = np.asarray(list(durations), dtype=np.float64)
+    if durations_arr.size == 0 or not bool(np.all(durations_arr > 0)):
+        raise ValueError("All benchmark trial durations must be strictly positive.")
     ops = num_ops / durations_arr
 
     median_ops = float(np.median(ops))
     q75, q25 = np.percentile(ops, [75, 25])
     p99_ops = float(np.percentile(ops, 1))
 
-    return {"median": median_ops, "iqr": float(q75 - q25), "p99_ops": p99_ops}
+    stats: Dict[str, Any] = {
+        "median": median_ops,
+        "iqr": float(q75 - q25),
+        "p99_ops": p99_ops,
+        "denominator": int(num_ops),
+    }
+    if unit is not None:
+        stats["unit"] = unit
+    if counts is not None:
+        stats["counts"] = dict(counts)
+    return stats
+
+
+def verify_operation_counts(
+    *,
+    op_name: str,
+    unit: str,
+    requested_items: int,
+    active_items: int,
+    actual_items: int,
+    expected_actual: Optional[int] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Validate and package out-of-timer operation counts so failed runs never pass."""
+    req = int(requested_items)
+    active = int(active_items)
+    actual = int(actual_items)
+    if req < 0 or active < 0 or actual < 0:
+        raise RuntimeError(
+            f"{op_name}: negative count detected (req={req}, active={active}, actual={actual})."
+        )
+    if active > req:
+        raise RuntimeError(f"{op_name}: active_items ({active}) exceeded requested_items ({req}).")
+    if expected_actual is not None and actual != int(expected_actual):
+        raise RuntimeError(
+            f"{op_name}: actual_items ({actual}) != expected ({int(expected_actual)}) "
+            f"[requested={req}, active={active}]."
+        )
+    payload: Dict[str, Any] = {
+        "unit": unit,
+        "requested_items": req,
+        "active_items": active,
+        "actual_items": actual,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 def get_system_info() -> dict[str, str | float | list[str]]:
@@ -320,9 +386,8 @@ class PythonBenchmarkValue:
         return self.id < other.id
 
 
-def to_python_values(jax_values: BenchmarkValue) -> List[PythonBenchmarkValue]:
-    """Converts JAX Struct-of-Arrays to Python List-of-Structs for fair comparison."""
-    host_values = jax.device_get(jax_values)
+def host_values_to_python(host_values: BenchmarkValue) -> List[PythonBenchmarkValue]:
+    """Convert already-on-host Struct-of-Arrays values to Python List-of-Structs."""
     ids = host_values.id.tolist()
     timestamps = host_values.timestamp.tolist()
     positions = host_values.position.tolist()
@@ -334,15 +399,50 @@ def to_python_values(jax_values: BenchmarkValue) -> List[PythonBenchmarkValue]:
     ]
 
 
-def run_jax_trials(
+def to_python_values(jax_values: BenchmarkValue) -> List[PythonBenchmarkValue]:
+    """Converts JAX Struct-of-Arrays to Python List-of-Structs for fair comparison."""
+    return host_values_to_python(jax.device_get(jax_values))
+
+
+@dataclass(frozen=True)
+class PreparedValues:
+    """Reusable per-batch device, host, and Python views built with one D2H copy."""
+
+    device: BenchmarkValue
+    host: BenchmarkValue
+    python: List[PythonBenchmarkValue]
+
+
+def prepare_benchmark_values(batch_size: int, key: jax.Array) -> PreparedValues:
+    """Generate one random BenchmarkValue batch and materialize its host/Python views once."""
+    device_values = BenchmarkValue.random(shape=(batch_size,), key=key)
+    host_values = jax.device_get(device_values)
+    return PreparedValues(
+        device=device_values,
+        host=host_values,
+        python=host_values_to_python(host_values),
+    )
+
+
+def make_device_args_supplier(
+    mode: str,
+    device_args: Tuple[Any, ...],
+    host_args: Tuple[Any, ...],
+) -> Callable[[], Tuple[Any, ...]]:
+    """Build a shared args supplier: kernel passes device buffers; e2e measures H2D put."""
+    if mode == "e2e":
+        return lambda: tuple(jax.device_put(arg) for arg in host_args)
+    return lambda: device_args
+
+
+def measure_jax_trials(
     func: Callable[..., Any],
     trials: int = 10,
     warmup: int = 5,
     include_device_transfer: bool = False,
     args_supplier: Optional[Callable[[], Tuple[Any, ...]]] = None,
-) -> List[float]:
-    """JIT, warm up, and measure JAX function latency per trial."""
-
+) -> Tuple[List[float], Any]:
+    """JIT, warm up, measure JAX latency, and return ``(durations, last_result)``."""
     jitted = jax.jit(func)
 
     def _invoke():
@@ -355,31 +455,56 @@ def run_jax_trials(
 
     # Warmup to avoid counting compilation and stabilize caches
     # Interleave GC to ensure clean state
+    last_result: Any = None
     for _ in range(max(1, warmup)):
-        _invoke()
+        result = _invoke()
+        del result
         gc.collect()
 
     durations: List[float] = []
-    for _ in range(trials):
-        # Ensure clean state before measurement
+    for trial_idx in range(trials):
+        # Release any prior device result before GC and before timing starts so
+        # previous buffer deallocation is never billed to the next trial.
+        last_result = None
         gc.collect()
 
         start = time.perf_counter()
-        _invoke()
+        result = _invoke()
         end = time.perf_counter()
         durations.append(end - start)
+        if trial_idx == trials - 1:
+            last_result = result
+        del result
 
+    return durations, last_result
+
+
+def run_jax_trials(
+    func: Callable[..., Any],
+    trials: int = 10,
+    warmup: int = 5,
+    include_device_transfer: bool = False,
+    args_supplier: Optional[Callable[[], Tuple[Any, ...]]] = None,
+) -> List[float]:
+    """JIT, warm up, and measure JAX function latency per trial."""
+    durations, _ = measure_jax_trials(
+        func,
+        trials=trials,
+        warmup=warmup,
+        include_device_transfer=include_device_transfer,
+        args_supplier=args_supplier,
+    )
     return durations
 
 
-def run_python_trials(
+def measure_python_trials(
     func: Callable[..., Any],
     trials: int = 10,
     warmup: int = 5,
     disable_gc: bool = False,
     setup: Optional[Callable[[], Any]] = None,
-) -> List[float]:
-    """Run a Python function multiple times and return per-trial durations.
+) -> Tuple[List[float], Any]:
+    """Measure Python latency and return ``(durations, last_result)``.
 
     When ``setup`` is given, it runs before the timer starts on every warmup and
     timed trial and its return value is passed to ``func`` so container setup or
@@ -389,6 +514,7 @@ def run_python_trials(
     def _run_once(state: Any) -> Any:
         return func() if setup is None else func(state)
 
+    last_result: Any = None
     # Warmup
     for _ in range(max(1, warmup)):
         state = setup() if setup is not None else None
@@ -404,7 +530,10 @@ def run_python_trials(
         gc.disable()
 
     try:
-        for _ in range(trials):
+        for trial_idx in range(trials):
+            # Drop any prior trial result before GC and before timing starts so
+            # previous container deallocation is never billed to the next trial.
+            last_result = None
             # If disable_gc is True, we force GC between trials to ensure fair start
             if disable_gc:
                 if gc_was_enabled:
@@ -421,17 +550,43 @@ def run_python_trials(
             result = _run_once(state)
             end = time.perf_counter()
             durations.append(end - start)
+            if trial_idx == trials - 1:
+                last_result = result
             del result, state
     finally:
         if disable_gc and gc_was_enabled:
             gc.enable()
 
+    return durations, last_result
+
+
+def run_python_trials(
+    func: Callable[..., Any],
+    trials: int = 10,
+    warmup: int = 5,
+    disable_gc: bool = False,
+    setup: Optional[Callable[[], Any]] = None,
+) -> List[float]:
+    """Run a Python function multiple times and return per-trial durations."""
+    durations, _ = measure_python_trials(
+        func,
+        trials=trials,
+        warmup=warmup,
+        disable_gc=disable_gc,
+        setup=setup,
+    )
     return durations
 
 
-def throughput_stats(num_ops: int, durations: Iterable[float]) -> Dict[str, float]:
-    """Public helper to compute ops/sec statistics."""
-    return _ops_stats(num_ops, durations)
+def throughput_stats(
+    num_ops: int,
+    durations: Iterable[float],
+    *,
+    unit: Optional[str] = None,
+    counts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Public helper to compute ops/sec statistics with optional unit and count metadata."""
+    return _ops_stats(num_ops, durations, unit=unit, counts=counts)
 
 
 def run_linear_container_benchmarks(
@@ -471,41 +626,60 @@ def run_linear_container_benchmarks(
     for batch_size in resolved_batch_sizes:
         print(f"  Batch Size: {batch_size}")
         key = jax.random.PRNGKey(batch_size)
-        values_device = BenchmarkValue.random(shape=(batch_size,), key=key)
-        values_host = jax.device_get(values_device)
-
-        precomputed_items = to_python_values(values_device)
+        prepared = prepare_benchmark_values(batch_size, key)
 
         def materialize_items(include_preprocessing: bool):
-            return to_python_values(values_device) if include_preprocessing else precomputed_items
+            return to_python_values(prepared.device) if include_preprocessing else prepared.python
 
         # Size each container solely from its own batch_size so sweep composition never
         # changes storage capacity or packed layout for the same batch size.
         requested_capacity = batch_size * 2
         container = container_class.build(max_size=requested_capacity, value_class=BenchmarkValue)
 
-        def add_args_supplier():
-            return (jax.device_put(values_host),) if mode == "e2e" else (values_device,)
-
-        add_durations = run_jax_trials(
+        add_args_supplier = make_device_args_supplier(mode, (prepared.device,), (prepared.host,))
+        add_durations, added_container = measure_jax_trials(
             lambda batch: getattr(container, add_method)(batch),
             trials=trials,
             args_supplier=add_args_supplier,
         )
-        add_stats = throughput_stats(batch_size, add_durations)
+        add_unit = f"{add_method}_items"
+        jax_add_counts = verify_operation_counts(
+            op_name=f"{container_name}.{add_method} (xtructure)",
+            unit=add_unit,
+            requested_items=batch_size,
+            active_items=batch_size,
+            actual_items=int(added_container.size),
+            expected_actual=batch_size,
+        )
+        add_stats = throughput_stats(
+            batch_size, add_durations, unit=add_unit, counts=jax_add_counts
+        )
 
-        filled_container = getattr(container, add_method)(values_device)
+        filled_container = added_container
         jax.block_until_ready(filled_container)
         # The container must be a jit ARGUMENT: as a closure constant XLA
         # can fold the whole remove into precomputed outputs (impossible
         # 40M+ ops/s readings).
-        remove_durations = run_jax_trials(
+        remove_durations, (after_remove, _) = measure_jax_trials(
             lambda container: getattr(container, remove_method)(batch_size),
             trials=trials,
             include_device_transfer=(mode == "e2e"),
             args_supplier=lambda: (filled_container,),
         )
-        remove_stats = throughput_stats(batch_size, remove_durations)
+        remove_unit = f"{remove_method}_items"
+        jax_removed = int(filled_container.size) - int(after_remove.size)
+        jax_remove_counts = verify_operation_counts(
+            op_name=f"{container_name}.{remove_method} (xtructure)",
+            unit=remove_unit,
+            requested_items=batch_size,
+            active_items=int(filled_container.size),
+            actual_items=jax_removed,
+            expected_actual=batch_size,
+            extra={"remaining_size": int(after_remove.size)},
+        )
+        remove_stats = throughput_stats(
+            batch_size, remove_durations, unit=remove_unit, counts=jax_remove_counts
+        )
 
         results["xtructure"].setdefault(add_key, []).append(add_stats)
         results["xtructure"].setdefault(remove_key, []).append(remove_stats)
@@ -513,19 +687,37 @@ def run_linear_container_benchmarks(
         def python_add_op():
             return python_add(materialize_items(mode == "e2e"))
 
-        add_durations = run_python_trials(python_add_op, trials=trials)
-        add_stats = throughput_stats(batch_size, add_durations)
+        add_durations, py_added = measure_python_trials(python_add_op, trials=trials)
+        py_add_counts = verify_operation_counts(
+            op_name=f"{container_name}.{add_method} (python)",
+            unit=add_unit,
+            requested_items=batch_size,
+            active_items=batch_size,
+            actual_items=len(py_added),
+            expected_actual=batch_size,
+        )
+        add_stats = throughput_stats(batch_size, add_durations, unit=add_unit, counts=py_add_counts)
 
         # Build the populated host baseline container outside the timer so remove latency
         # excludes initial container construction and matches JAX's pre-filled container.
         # Consistent with benchmark_heapq_delete, remove-side e2e only adds D2H transfer
         # on JAX because the pre-populated host Python container already returns host items.
-        remove_durations = run_python_trials(
+        remove_durations, py_removed = measure_python_trials(
             lambda py_container: python_remove(py_container, batch_size),
             trials=trials,
-            setup=lambda: python_remove_setup(precomputed_items),
+            setup=lambda: python_remove_setup(prepared.python),
         )
-        remove_stats = throughput_stats(batch_size, remove_durations)
+        py_remove_counts = verify_operation_counts(
+            op_name=f"{container_name}.{remove_method} (python)",
+            unit=remove_unit,
+            requested_items=batch_size,
+            active_items=len(prepared.python),
+            actual_items=len(py_removed),
+            expected_actual=batch_size,
+        )
+        remove_stats = throughput_stats(
+            batch_size, remove_durations, unit=remove_unit, counts=py_remove_counts
+        )
 
         results["python"].setdefault(add_key, []).append(add_stats)
         results["python"].setdefault(remove_key, []).append(remove_stats)
@@ -568,6 +760,15 @@ def _capacity_label(meta: Optional[Dict[str, Any]], op_name: str) -> str:
     return "-"
 
 
+def _counts_label(entry: Any) -> str:
+    if isinstance(entry, dict) and isinstance(entry.get("counts"), dict):
+        counts = entry["counts"]
+        actual = int(counts["actual_items"])
+        requested = int(counts["requested_items"])
+        return f"{actual:,}/{requested:,}"
+    return "-"
+
+
 def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str) -> None:
     batch_sizes = results.get("batch_sizes", [])
     batch_metadata = results.get("batch_metadata")
@@ -606,6 +807,7 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
                     cap_label,
                     op_name,
                     "xtructure",
+                    _counts_label(xtructure_data),
                     human_format(xtructure_perf),
                     f"±{human_format(xtructure_iqr)}",
                     xtructure_p99,
@@ -630,6 +832,7 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
                     "",
                     op_name,
                     "python",
+                    _counts_label(python_data),
                     human_format(python_perf),
                     f"±{human_format(python_iqr)}",
                     python_p99,
@@ -641,6 +844,7 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
         "Capacity",
         "Operation",
         "Implementation",
+        "Actual/Req",
         "Ops/Sec (Median)",
         "IQR",
         "P99",
