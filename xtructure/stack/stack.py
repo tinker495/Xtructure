@@ -9,8 +9,8 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..core.packing import (
     normalize_scalar_index,
     packed_default_store,
+    read_bounded_items,
     read_item_at,
-    read_items,
     write_items,
 )
 from ..core.protocol import Xtructurable
@@ -23,41 +23,30 @@ def _stack_build_jit(max_size: int, value_class: type[Xtructurable]):
     return Stack(max_size=max_size, value_class=value_class, size=size, val_store=val_store)
 
 
-@partial(jax.jit, static_argnums=(1,))
-def _stack_pop_jit(stack, num_items: int = 1):
-    if num_items < 0:
-        raise ValueError("num_items must be non-negative")
+def _stack_read(stack, num_items: int) -> tuple[Xtructurable, jax.Array]:
     size = jnp.minimum(stack.size, SIZE_DTYPE(stack.max_size))
-    valid_count = jnp.minimum(size, SIZE_DTYPE(min(num_items, stack.max_size))).astype(jnp.int32)
-    new_size = size - valid_count.astype(SIZE_DTYPE)
-    popped_items = read_items(
+    items, valid_count = read_bounded_items(
         stack.value_class,
         stack.max_size,
         stack.val_store,
-        new_size.astype(jnp.int32),
-        valid_count,
+        SIZE_DTYPE(0),
+        size,
         num_items,
-        may_exceed_end=False,
+        from_end=True,
     )
+    return items, size - valid_count
+
+
+@partial(jax.jit, static_argnums=(1,))
+def _stack_pop_jit(stack, num_items: int = 1):
+    popped_items, new_size = _stack_read(stack, num_items)
     return replace(stack, size=new_size), popped_items
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _stack_peek_jit(stack, num_items: int = 1):
-    if num_items < 0:
-        raise ValueError("num_items must be non-negative")
-    size = jnp.minimum(stack.size, SIZE_DTYPE(stack.max_size))
-    valid_count = jnp.minimum(size, SIZE_DTYPE(min(num_items, stack.max_size))).astype(jnp.int32)
-    start = (size - valid_count.astype(SIZE_DTYPE)).astype(jnp.int32)
-    return read_items(
-        stack.value_class,
-        stack.max_size,
-        stack.val_store,
-        start,
-        valid_count,
-        num_items,
-        may_exceed_end=False,
-    )
+    items, _ = _stack_read(stack, num_items)
+    return items
 
 
 @jax.jit
