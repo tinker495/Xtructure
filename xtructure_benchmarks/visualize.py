@@ -6,7 +6,12 @@ import matplotlib.pyplot as plt
 import tyro
 from matplotlib.ticker import FuncFormatter
 
-from xtructure_benchmarks.common import human_format
+from xtructure_benchmarks.common import (
+    GPU_WORKLOAD_MIN_BATCH_SIZE,
+    human_format,
+    list_container_result_files,
+    select_gpu_report_indices,
+)
 
 matplotlib.use("Agg")
 
@@ -18,11 +23,30 @@ def plot_performance(results_path: Path):
     with open(results_path, "r") as f:
         data = json.load(f)
 
-    batch_sizes = data["batch_sizes"]
+    all_batch_sizes = data["batch_sizes"]
+    gpu_indices = select_gpu_report_indices(data)
+    data_structure_name = results_path.stem.split("_")[0].capitalize()
+    if not gpu_indices:
+        removed_plots = []
+        for stale_plot in sorted(
+            results_path.parent.glob(f"{data_structure_name.lower()}_*_performance.png")
+        ):
+            stale_plot.unlink()
+            removed_plots.append(stale_plot.name)
+        if removed_plots:
+            print(
+                f"Removed stale GPU performance plot(s) for {data_structure_name}: "
+                f"{', '.join(removed_plots)}"
+            )
+        print(
+            f"Skipping GPU performance plots for {data_structure_name}: "
+            f"no batch sizes >= {GPU_WORKLOAD_MIN_BATCH_SIZE:,} (smoke only)."
+        )
+        return
+
+    batch_sizes = [all_batch_sizes[idx] for idx in gpu_indices]
     xtructure_data = data["xtructure"]
     python_data = data["python"]
-
-    data_structure_name = results_path.stem.split("_")[0].capitalize()
 
     # Determine the operations (e.g., insert, lookup, push, pop)
     operations = list(xtructure_data.keys())
@@ -34,13 +58,14 @@ def plot_performance(results_path: Path):
         op_name = op.replace("_ops_per_sec", "").capitalize()
         title = f"{data_structure_name} {op_name} Performance"
 
-        # Extract median values and error bars from new format
+        # Extract median values and error bars from GPU-eligible batches in ascending order
         xtructure_values = []
         xtructure_errors = []
         python_values = []
         python_errors = []
 
-        for result in xtructure_data[op]:
+        for idx in gpu_indices:
+            result = xtructure_data[op][idx]
             if isinstance(result, dict):
                 xtructure_values.append(result["median"])
                 xtructure_errors.append(result["iqr"] / 2)  # Half IQR for error bars
@@ -49,13 +74,13 @@ def plot_performance(results_path: Path):
                 xtructure_values.append(result)
                 xtructure_errors.append(0)
 
-        for result in python_data[op]:
-            if isinstance(result, dict):
-                python_values.append(result["median"])
-                python_errors.append(result["iqr"] / 2)  # Half IQR for error bars
+            py_result = python_data[op][idx]
+            if isinstance(py_result, dict):
+                python_values.append(py_result["median"])
+                python_errors.append(py_result["iqr"] / 2)  # Half IQR for error bars
             else:
                 # Backward compatibility
-                python_values.append(result)
+                python_values.append(py_result)
                 python_errors.append(0)
 
         plt.errorbar(
@@ -102,7 +127,7 @@ def visualize_all():
     """
     results_dir = Path(__file__).parent / "results"
 
-    for results_file in results_dir.glob("*_results.json"):
+    for results_file in list_container_result_files(results_dir):
         print(f"Processing {results_file}...")
         plot_performance(results_file)
 

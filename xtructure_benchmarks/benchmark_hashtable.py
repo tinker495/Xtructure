@@ -1,5 +1,5 @@
 import json
-from typing import Any, Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 import jax
 import tyro
@@ -8,10 +8,11 @@ from xtructure import HashTable
 from xtructure_benchmarks.common import (
     RESULTS_DIR,
     BenchmarkValue,
+    build_results_envelope,
     check_system_load,
-    get_system_info,
     parse_batch_sizes,
     print_results_table,
+    resolve_batch_sizes,
     run_jax_trials,
     run_python_trials,
     throughput_stats,
@@ -45,18 +46,12 @@ def benchmark_dict_lookup(
 
 def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional[List[int]] = None):
     """Runs the full suite of HashTable benchmarks and saves the results."""
-    # Using smaller batch sizes to ensure completion within a reasonable time
-    if batch_sizes is None:
-        batch_sizes = [2**10, 2**12, 2**14]
+    plan = resolve_batch_sizes(batch_sizes)
+    resolved_batch_sizes = list(plan.batch_sizes)
 
     check_system_load()
 
-    results: Dict[str, Any] = {
-        "batch_sizes": batch_sizes,
-        "xtructure": {},
-        "python": {},
-        "environment": get_system_info(),
-    }
+    results = build_results_envelope(plan)
     load_factor_inverse = 1.5  # Keep load factor constant across batch sizes
 
     print("Running HashTable Benchmarks...")
@@ -65,7 +60,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
         print("JAX devices:", ", ".join([d.platform + ":" + d.device_kind for d in jax.devices()]))
     except Exception:
         pass
-    for batch_size in batch_sizes:
+    for batch_size in resolved_batch_sizes:
         print(f"  Batch Size: {batch_size}")
         key = jax.random.PRNGKey(0)
         keys_device = BenchmarkValue.random(shape=(batch_size,), key=key)
