@@ -16,8 +16,9 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..core.hash import validate_hash_dtype
 from ..core.layout import get_type_layout
 from ..core.pytree_ops import ArraySpec, ItemSpec, parse_item_spec
-from .hash_utils import _check_probe_matches_inputs
+from .hash_utils import _check_probe_matches_inputs, _normalize_batch_mask
 from .insert import (
+    _empty_insert_result,
     _hashtable_insert_jit,
     _hashtable_parallel_insert_jit,
     _parallel_insert_resolved_jit,
@@ -176,11 +177,10 @@ class HashTable:
         already unique to skip redundant intra-batch deduplication.
         """
         shape = self._check_keys(inputs, batched=True, probe=probe)
-        if filled is False:
+        disabled, mask = _normalize_batch_mask(filled, shape)
+        if shape[0] == 0 or disabled:
             return _empty_lookup_result(shape)
-        return _hashtable_lookup_parallel_jit(
-            self, inputs, None if filled is True else filled, probe, assume_unique
-        )
+        return _hashtable_lookup_parallel_jit(self, inputs, mask, probe, assume_unique)
 
     def lookup_parallel_with_probe(
         self,
@@ -197,20 +197,22 @@ class HashTable:
         pass it back to :meth:`parallel_insert` (``probe=...``) to skip the second,
         redundant hash pass. Table behaviour is identical to :meth:`lookup_parallel`.
         """
-        self._check_keys(inputs, batched=True, probe=probe)
+        shape = self._check_keys(inputs, batched=True, probe=probe)
+        disabled, mask = _normalize_batch_mask(filled, shape)
         return _hashtable_lookup_parallel_with_probe_jit(
             self,
             inputs,
-            None if isinstance(filled, bool) else filled,
+            mask,
             probe,
             assume_unique,
-            disabled=filled is False,
+            disabled=disabled or shape[0] == 0,
         )
 
-    def _check_resolved_batch(self, inputs: Any, filled: jax.Array) -> None:
+    def _check_resolved_batch(self, inputs: Any, filled: jax.Array) -> tuple[int, ...]:
         shape = self._check_keys(inputs, batched=True)
         if filled.shape != shape or filled.dtype != jnp.bool_:
             raise ValueError("filled must be a boolean vector aligned with inputs")
+        return shape
 
     def resolve_parallel(
         self, inputs: Any, filled: jax.Array
@@ -220,7 +222,10 @@ class HashTable:
         Both inputs and their boolean mask have one batch axis. The first two
         results match lookup_parallel(..., assume_unique=True).
         """
-        self._check_resolved_batch(inputs, filled)
+        shape = self._check_resolved_batch(inputs, filled)
+        if shape[0] == 0:
+            idx, found = _empty_lookup_result(shape)
+            return idx, found, ResolvedHashSlots.default(shape)
         return _resolve_parallel_jit(self, inputs, filled)
 
     def parallel_insert_resolved(
@@ -233,9 +238,11 @@ class HashTable:
         Every selected row must have been active when resolved. The result
         follows parallel_insert(..., assume_unique=True), including masked lanes.
         """
-        self._check_resolved_batch(inputs, filled)
+        shape = self._check_resolved_batch(inputs, filled)
         if any(leaf.shape != filled.shape for leaf in jax.tree.leaves(slots)):
             raise ValueError("resolved slots must be row-aligned with inputs")
+        if shape[0] == 0:
+            return _empty_insert_result(self, shape)
         return _parallel_insert_resolved_jit(self, inputs, slots, filled)
 
     def insert(self, input: Any) -> tuple["HashTable", jax.Array, HashIdx]:
@@ -262,16 +269,21 @@ class HashTable:
         already unique. This skips the otherwise redundant intra-batch deduplication.
         """
         shape = self._check_keys(inputs, batched=True, probe=probe)
-        if (
-            unique_key is not None
-            and jax.dtypes.canonicalize_dtype(unique_key.dtype) != unique_key.dtype
-        ):
-            raise TypeError("64-bit unique_key priorities require JAX x64 mode.")
+        disabled, mask = _normalize_batch_mask(filled, shape)
+        if unique_key is not None:
+            if unique_key.shape != shape:
+                raise ValueError(
+                    f"unique_key shape {unique_key.shape} does not match batch shape {shape}"
+                )
+            if jax.dtypes.canonicalize_dtype(unique_key.dtype) != unique_key.dtype:
+                raise TypeError("64-bit unique_key priorities require JAX x64 mode.")
+        if shape[0] == 0 or disabled:
+            return _empty_insert_result(self, shape)
         return _hashtable_parallel_insert_jit(
             self,
             inputs,
             shape,
-            filled,
+            mask,
             unique_key,
             probe,
             assume_unique,
