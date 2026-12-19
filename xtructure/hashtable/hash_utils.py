@@ -58,10 +58,15 @@ def _unique_mask_from_group_ids(
     indices = jnp.arange(batch_len, dtype=jnp.int32)
 
     if unique_key is not None:
-        masked_key = jnp.where(filled, unique_key, jnp.inf)
-        min_keys = (
-            jnp.full((batch_len,), jnp.inf, dtype=masked_key.dtype).at[inverse].min(masked_key)
+        costs = jnp.asarray(unique_key)
+        # An infinity sentinel rounds large integer costs to the same float.
+        upper = (
+            jnp.asarray(jnp.iinfo(costs.dtype).max, dtype=costs.dtype)
+            if jnp.issubdtype(costs.dtype, jnp.integer)
+            else jnp.inf
         )
+        masked_key = jnp.where(filled, costs, upper)
+        min_keys = jnp.full_like(masked_key, upper).at[inverse].min(masked_key)
         candidate_indices = jnp.where(
             jnp.logical_and(filled, masked_key == min_keys[inverse]), indices, batch_len
         )
