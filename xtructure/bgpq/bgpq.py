@@ -29,7 +29,6 @@ from ._insert import (
     _bgpq_insert_sorted_masked_jit,
     _bgpq_insert_sorted_rows_jit,
     _bgpq_make_batched_jit,
-    _bgpq_make_batched_like_jit,
     _bgpq_merge_buffer_jit,
 )
 
@@ -182,11 +181,11 @@ class BGPQ:
                 - Batched key array
                 - Batched value payload
         """
-        return _bgpq_make_batched_jit(key, val, batch_size)
+        return _bgpq_make_batched_jit(key, val, batch_size, "BGPQ.make_batched")
 
     def make_batched_like(self, key: chex.Array, val: Any):
         """Pad `key`/`val` to this heap's `batch_size` (a `static_fields` config)."""
-        return _bgpq_make_batched_like_jit(self, key, val)
+        return _bgpq_make_batched_jit(key, val, int(self.batch_size), "BGPQ.make_batched_like")
 
     def insert(self, block_key: chex.Array, block_val: Any) -> "BGPQ":
         """
