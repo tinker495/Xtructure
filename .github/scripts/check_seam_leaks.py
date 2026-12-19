@@ -25,7 +25,9 @@ SANCTIONED_XTRUCTURE_SEAMS = frozenset(
     }
 )
 
-UNAPPROVED_XTRUCTURE_CHILDREN = frozenset({"core", "hashtable", "bgpq", "queue", "stack"})
+UNAPPROVED_XTRUCTURE_CHILDREN = frozenset(
+    {"core", "hashtable", "bgpq", "queue", "stack", "block_pool", "ragged"}
+)
 
 XTRUCTURE_INTERNAL_STORAGE_ATTRS: frozenset[str] = frozenset(
     {
@@ -35,6 +37,9 @@ XTRUCTURE_INTERNAL_STORAGE_ATTRS: frozenset[str] = frozenset(
         "val_store",
         "bucket_fill_levels",
         "fingerprints",
+        "key_spec",
+        "free_ids",
+        "allocated_mask",
     }
 )
 
@@ -140,14 +145,71 @@ def _private_modules(root: Path, package: str, node: ast.Import | ast.ImportFrom
             yield f"{module}.{alias.name}"
 
 
+def _hash_table_receivers(tree: ast.AST) -> set[ast.expr]:
+    """Track simple HashTable bindings per scope without reserving the name 'table'."""
+    types = {"HashTable"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "xtructure":
+            types.update(a.asname for a in node.names if a.name == "HashTable" and a.asname)
+
+    def is_type(expr: ast.expr | None) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in types
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str) and expr.value in types
+        return isinstance(expr, ast.Attribute) and expr.attr == "HashTable"
+
+    receivers: set[ast.expr] = set()
+
+    def visit(node: ast.AST, names: set[str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            names = names.copy()
+        if isinstance(node, ast.arg):
+            names.discard(node.arg)
+            if is_type(node.annotation):
+                names.add(node.arg)
+        for child in ast.iter_child_nodes(node):
+            visit(child, names)
+        if isinstance(node, ast.Name) and (
+            node.id in names or node.id in {"hashtable", "hash_table"}
+        ):
+            receivers.add(node)
+        elif isinstance(node, ast.Attribute) and node.attr in {"hashtable", "hash_table"}:
+            receivers.add(node)
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if is_type(fn) or (
+                isinstance(fn, ast.Attribute)
+                and (
+                    (fn.attr == "build" and is_type(fn.value))
+                    or (fn.attr == "replace" and fn.value in receivers)
+                )
+            ):
+                receivers.add(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            typed = isinstance(node, ast.AnnAssign) and is_type(node.annotation)
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name):
+                    names.discard(target.id)
+                    if typed or (node.value is not None and node.value in receivers):
+                        names.add(target.id)
+
+    visit(tree, set())
+    return receivers
+
+
 def _check_xtructure_internal_storage_access(
     tree: ast.AST,
     source: str,
     rel_path: str,
 ) -> list[SeamViolation]:
     violations: list[SeamViolation] = []
+    receivers = _hash_table_receivers(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in XTRUCTURE_INTERNAL_STORAGE_ATTRS:
+        if isinstance(node, ast.Attribute) and (
+            node.attr in XTRUCTURE_INTERNAL_STORAGE_ATTRS
+            or (node.attr == "table" and node.value in receivers)
+        ):
             raw = (ast.get_source_segment(source, node) or f".{node.attr}").strip()
             violations.append(
                 SeamViolation(
@@ -167,7 +229,9 @@ def _check_xtructure_internal_storage_access(
             and node.func.attr == "replace"
         ):
             for kw in node.keywords:
-                if kw.arg in XTRUCTURE_INTERNAL_STORAGE_ATTRS:
+                if kw.arg in XTRUCTURE_INTERNAL_STORAGE_ATTRS or (
+                    kw.arg == "table" and node.func.value in receivers
+                ):
                     raw = (ast.get_source_segment(source, kw) or f"{kw.arg}=...").strip()
                     violations.append(
                         SeamViolation(

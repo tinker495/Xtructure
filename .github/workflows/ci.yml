@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -14,19 +15,29 @@ concurrency:
 jobs:
   lint:
     name: Lint and format
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check stacked PR base
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        run: python3 .github/scripts/check_pr_base.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.12'
       - run: uv sync --locked --no-default-groups --group dev
       - run: uv run --no-sync pre-commit run --all-files
       - run: uv run --no-sync python .github/scripts/check_seam_leaks.py
-      - run: uv run --no-sync python .github/scripts/check_runtime_contracts.py
+      - run: uv run --no-sync python .github/scripts/check_runtime_contracts.py --offline
 
   types:
     name: ty new diagnostics

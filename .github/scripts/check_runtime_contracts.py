@@ -730,6 +730,38 @@ def check_runtime_imports_and_cli(root: Path) -> list[str]:
     return errors
 
 
+def check_checkout_alignment(root: Path) -> list[str]:
+    """Compare against the local tracking ref only, without fetching."""
+    if not (root / ".git").exists():
+        return []
+    try:
+        counts = subprocess.run(
+            ["git", "rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if counts.returncode:
+            # Archives, new clones and shallow CI checkouts may lack the tracking ref.
+            return []
+        ahead, behind = map(int, counts.stdout.split())
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=root,
+            text=True,
+            timeout=10,
+        ).strip()
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        return [f"{root.name}: cannot check origin/main alignment: {exc}"]
+    if behind:
+        return [f"{root.name} ({branch}) is {behind} commit(s) behind origin/main; check the base."]
+    if not ahead and branch not in {"main", "HEAD"}:
+        return [f"{root.name} ({branch}) is already included in origin/main; check the branch."]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -762,6 +794,9 @@ def main() -> int:
         )
     )
     errors.extend(check_runtime_imports_and_cli(root))
+    if not args.offline:
+        for warning in check_checkout_alignment(root):
+            print(f"Warning: {warning}", file=sys.stderr)
 
     if errors:
         print(f"Runtime contract violations ({len(errors)}):", file=sys.stderr)
