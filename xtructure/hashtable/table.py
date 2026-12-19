@@ -262,6 +262,11 @@ class HashTable:
         already unique. This skips the otherwise redundant intra-batch deduplication.
         """
         shape = self._check_keys(inputs, batched=True, probe=probe)
+        if (
+            unique_key is not None
+            and jax.dtypes.canonicalize_dtype(unique_key.dtype) != unique_key.dtype
+        ):
+            raise TypeError("64-bit unique_key priorities require JAX x64 mode.")
         return _hashtable_parallel_insert_jit(
             self,
             inputs,

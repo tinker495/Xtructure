@@ -69,7 +69,9 @@ that can be reused with the same table and input batch.
 the updated table, an inserted mask, a present mask, and slot indices.
 A boolean `filled` vector selects active rows. By default all rows are active.
 The lowest `unique_key` wins among duplicates, with ties going to the first
-active row. Without priorities, the first active row wins.
+active row. Integer priorities are compared in their original dtype. Enable
+JAX x64 before passing 64-bit priorities, even if the table keys are 32-bit.
+Without priorities, the first active row wins.
 
 Only representatives set the masks. The inserted mask marks new entries
 and the present mask also includes entries already in the table. Active
