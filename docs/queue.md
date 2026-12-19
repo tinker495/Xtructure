@@ -1,60 +1,98 @@
 # `Queue` Usage
 
-A JAX-compatible bounded batched Queue data structure, designed for FIFO (First-In, First-Out) operations. It is optimized for parallel execution on hardware like GPUs.
+A JAX-compatible bounded batched Queue data structure for FIFO (First-In, First-Out) operations, backed by a single packed byte buffer on GPU and TPU.
 
-Define data classes by inheriting from `Xtructurable`.
+GPU workload validation starts at `1,024` input items per batched operation (standard sweep: `1,024`, `4,096`, `16,384`; see [`xtructure_benchmarks/README.md`](https://github.com/tinker495/Xtructure/blob/main/xtructure_benchmarks/README.md)). Choosing `max_size % 128 == 0` aligns packed row groups on GPU/TPU. Both conventions are performance guidelines; the public API also supports single-item and partial-batch calls.
+
+## Batched GPU example
 
 ```python
+from typing import Annotated
+
 import jax
 import jax.numpy as jnp
-from xtructure import Queue, FieldDescriptor, Xtructurable
+
+from xtructure import FieldDescriptor, Queue, Xtructurable
 
 
-# Define a data structure to store in the queue
 class Point(Xtructurable):
-    x: FieldDescriptor.scalar(dtype=jnp.uint32)
-    y: FieldDescriptor.scalar(dtype=jnp.uint32)
+    x: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+    y: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
 
 
-# 1. Build the Queue
-#    Queue.build(max_size, value_class)
-queue = Queue.build(max_size=1000, value_class=Point)
+# 1. Build the Queue: distinguish input batch_size from storage capacity.
+batch_size = 1024
+capacity = 2 * batch_size
+queue = Queue.build(max_size=capacity, value_class=Point)
 
-# 2. Enqueue a single item
-p1 = Point(x=jnp.array(1, dtype=jnp.uint32), y=jnp.array(2, dtype=jnp.uint32))
-queue = queue.enqueue(p1)
-print(f"Queue size after enqueuing one item: {queue.size}")
-print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
-
-
-# 3. Enqueue a batch of items
-batch_points = Point(x=jnp.arange(10, dtype=jnp.uint32), y=jnp.arange(10, 20, dtype=jnp.uint32))
+# 2. Enqueue a full GPU batch of 1,024 items.
+batch_points = Point(
+    x=jnp.arange(batch_size, dtype=jnp.uint32),
+    y=jnp.arange(batch_size, 2 * batch_size, dtype=jnp.uint32),
+)
 queue = queue.enqueue(batch_points)
-print(f"Queue size after enqueuing a batch: {queue.size}")
-print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
+print(
+    f"After enqueue: input={batch_size}, active={batch_size}, "
+    f"live_size={int(queue.size)}, head={int(queue.head)}, tail={int(queue.tail)}, "
+    f"capacity={queue.max_size}"
+)
 
-# 4. Peek at the front item
-#    Does not modify the queue
-peeked_item = queue.peek()
-print("Peeked item:", peeked_item)
-assert queue.size == 11  # Unchanged
+# 3. Peek at the front batch without advancing head.
+peeked = queue.peek(batch_size)
+assert int(queue.head) == 0 and int(queue.size) == batch_size
 
-# 5. Dequeue a batch of items
-#    Removes the first 5 items from the queue
-queue, dequeued_items = queue.dequeue(5)
-print(f"Queue size after dequeuing 5 items: {queue.size}")
-print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
-print("Dequeued items (x-values):", dequeued_items.x)
+# 4. Dequeue the front batch and verify FIFO endpoints without printing all 1,024 rows.
+before_size = int(queue.size)
+queue, dequeued = queue.dequeue(batch_size)
+valid_dequeued = before_size - int(queue.size)
+assert bool(jnp.array_equal(peeked.x, dequeued.x))
+print(
+    f"After dequeue: requested={batch_size}, valid_dequeued={valid_dequeued}, "
+    f"first_x={int(dequeued.x[0])}, last_x={int(dequeued.x[valid_dequeued - 1])}, "
+    f"head={int(queue.head)}, tail={int(queue.tail)}, remaining={int(queue.size)}"
+)
 
-# 6. Dequeue a single item
-queue, dequeued_item = queue.dequeue()
-print(f"Queue size after dequeuing one item: {queue.size}")
-print("Dequeued item:", dequeued_item)
-
-# 7. Clear the queue
+# 5. Masked enqueue: input width (1,024) stays fixed while active count is half.
 queue = queue.clear()
-print(f"Queue size after clearing: {queue.size}")
-print(f"Queue head: {queue.head}, Queue tail: {queue.tail}")
+active_mask = (jnp.arange(batch_size) % 2) == 0
+queue = queue.enqueue(batch_points, valid=active_mask)
+print(
+    f"After masked enqueue: input={batch_size}, active={int(jnp.sum(active_mask))}, "
+    f"live_size={int(queue.size)}, capacity={queue.max_size}"
+)
+```
+
+## Single-item and partial-read checks (API behavior)
+
+Single-item operations and short tails illustrate API return shapes and default-padded reads rather than GPU workload throughput:
+
+```python
+from typing import Annotated
+
+import jax
+import jax.numpy as jnp
+
+from xtructure import FieldDescriptor, Queue, Xtructurable
+
+
+class Point(Xtructurable):
+    x: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+    y: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+
+
+queue = Queue.build(max_size=128, value_class=Point)
+p1 = Point(x=jnp.uint32(1), y=jnp.uint32(2))
+queue = queue.enqueue(p1)
+single = queue.peek()  # scalar shape () when num_items=1
+queue, dequeued_single = queue.dequeue()
+print(f"Single-item API: shape={dequeued_single.shape}, x={int(dequeued_single.x)}, remaining={int(queue.size)}")
+
+# Partial tail read: requesting more items than live returns defaults in the tail.
+queue = queue.enqueue(Point(x=jnp.array([10, 20], dtype=jnp.uint32), y=jnp.array([1, 2], dtype=jnp.uint32)))
+before = int(queue.size)
+queue, tail = queue.dequeue(4)
+valid = before - int(queue.size)
+print(f"Partial tail dequeue: requested=4, valid={valid}, prefix_x={tail.x[:valid].tolist()}, tail_default_x={tail.x[valid:].tolist()}")
 ```
 
 ## Key `Queue` Details

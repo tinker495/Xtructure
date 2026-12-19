@@ -1,55 +1,97 @@
 # `Stack` Usage
 
-A JAX-compatible bounded batched Stack data structure, designed for LIFO (Last-In, First-Out) operations. It is optimized for parallel execution on hardware like GPUs.
+A JAX-compatible bounded batched Stack data structure for LIFO (Last-In, First-Out) operations, backed by a single packed byte buffer on GPU and TPU.
 
-Define data classes by inheriting from `Xtructurable`.
+GPU workload validation starts at `1,024` input items per batched operation (standard sweep: `1,024`, `4,096`, `16,384`; see [`xtructure_benchmarks/README.md`](https://github.com/tinker495/Xtructure/blob/main/xtructure_benchmarks/README.md)). Choosing `max_size % 128 == 0` aligns packed row groups on GPU/TPU. Both conventions are performance guidelines; the public API also supports single-item and partial-batch calls.
+
+## Batched GPU example
 
 ```python
+from typing import Annotated
+
 import jax
 import jax.numpy as jnp
-from xtructure import Stack, FieldDescriptor, Xtructurable
+
+from xtructure import FieldDescriptor, Stack, Xtructurable
 
 
-# Define a data structure to store in the stack
 class Point(Xtructurable):
-    x: FieldDescriptor.scalar(dtype=jnp.uint32)
-    y: FieldDescriptor.scalar(dtype=jnp.uint32)
+    x: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+    y: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
 
 
-# 1. Build the Stack
-#    Stack.build(max_size, value_class)
-stack = Stack.build(max_size=1000, value_class=Point)
+# 1. Build the Stack: distinguish input batch_size from storage capacity.
+batch_size = 1024
+capacity = 2 * batch_size
+stack = Stack.build(max_size=capacity, value_class=Point)
 
-# 2. Push a single item
-p1 = Point(x=jnp.array(1, dtype=jnp.uint32), y=jnp.array(2, dtype=jnp.uint32))
-stack = stack.push(p1)
-print(f"Stack size after pushing one item: {stack.size}")
-
-# 3. Push a batch of items
-batch_points = Point(x=jnp.arange(10, dtype=jnp.uint32), y=jnp.arange(10, 20, dtype=jnp.uint32))
+# 2. Push a full GPU batch of 1,024 items.
+batch_points = Point(
+    x=jnp.arange(batch_size, dtype=jnp.uint32),
+    y=jnp.arange(batch_size, 2 * batch_size, dtype=jnp.uint32),
+)
 stack = stack.push(batch_points)
-print(f"Stack size after pushing a batch: {stack.size}")
+print(
+    f"After push: input={batch_size}, active={batch_size}, "
+    f"live_size={int(stack.size)}, capacity={stack.max_size}"
+)
 
-# 4. Peek at the top item
-#    Does not modify the stack
-peeked_item = stack.peek()
-print("Peeked item:", peeked_item)
-assert stack.size == 11  # Unchanged
+# 3. Peek at the top batch without modifying the stack.
+peeked = stack.peek(batch_size)
+assert int(stack.size) == batch_size
 
-# 5. Pop a batch of items
-#    Removes the top 5 items from the stack
-stack, popped_items = stack.pop(5)
-print(f"Stack size after popping 5 items: {stack.size}")
-print("Popped items (y-values):", popped_items.y)
+# 4. Pop the top batch and confirm LIFO endpoints without printing all 1,024 rows.
+before_size = int(stack.size)
+stack, popped = stack.pop(batch_size)
+valid_popped = before_size - int(stack.size)
+assert bool(jnp.array_equal(peeked.x, popped.x))
+print(
+    f"After pop: requested={batch_size}, valid_popped={valid_popped}, "
+    f"first_x={int(popped.x[0])}, last_x={int(popped.x[valid_popped - 1])}, "
+    f"remaining={int(stack.size)}"
+)
 
-# 6. Pop a single item
-stack, popped_item = stack.pop()
-print(f"Stack size after popping one item: {stack.size}")
-print("Popped item:", popped_item)
-
-# 7. Clear the stack
+# 5. Masked push: input width (1,024) stays fixed while active count is half.
+active_mask = (jnp.arange(batch_size) % 2) == 0
+stack = stack.push(batch_points, valid=active_mask)
+print(
+    f"After masked push: input={batch_size}, active={int(jnp.sum(active_mask))}, "
+    f"live_size={int(stack.size)}, capacity={stack.max_size}"
+)
 stack = stack.clear()
-print(f"Stack size after clearing: {stack.size}")
+```
+
+## Single-item and partial-read checks (API behavior)
+
+Single-item operations and short tails illustrate API return shapes and default-padded reads rather than GPU workload throughput:
+
+```python
+from typing import Annotated
+
+import jax
+import jax.numpy as jnp
+
+from xtructure import FieldDescriptor, Stack, Xtructurable
+
+
+class Point(Xtructurable):
+    x: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+    y: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint32)]
+
+
+stack = Stack.build(max_size=128, value_class=Point)
+p1 = Point(x=jnp.uint32(1), y=jnp.uint32(2))
+stack = stack.push(p1)
+single = stack.peek()  # scalar shape () when num_items=1
+stack, popped_single = stack.pop()
+print(f"Single-item API: shape={popped_single.shape}, x={int(popped_single.x)}, remaining={int(stack.size)}")
+
+# Partial tail read: requesting more items than live returns defaults in the tail.
+stack = stack.push(Point(x=jnp.array([10, 20], dtype=jnp.uint32), y=jnp.array([1, 2], dtype=jnp.uint32)))
+before = int(stack.size)
+stack, tail = stack.pop(4)
+valid = before - int(stack.size)
+print(f"Partial tail pop: requested=4, valid={valid}, prefix_x={tail.x[:valid].tolist()}, tail_default_x={tail.x[valid:].tolist()}")
 ```
 
 ## Key `Stack` Details

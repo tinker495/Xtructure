@@ -92,7 +92,7 @@ see [runtime validation](docs/core_concepts.md#runtime-validation) for the bound
 import jax
 import jax.numpy as jnp
 
-from xtructure import BGPQ, FieldDescriptor, HashTable, Xtructurable
+from xtructure import BGPQ, FieldDescriptor, HashTable, Queue, Stack, Xtructurable
 from xtructure import numpy as xnp  # Recommended import method
 
 
@@ -102,58 +102,78 @@ class MyDataValue(Xtructurable):
     b: FieldDescriptor.tensor(dtype=jnp.uint32, shape=(1, 2))
 
 
+# Standard GPU batch examples start at 1,024 input items per operation.
+# See xtructure_benchmarks/README.md for the 1,024 / 4,096 / 16,384 benchmark sweep.
+batch_size = 1024
+
 # --- HashTable Example ---
 print("--- HashTable Example ---")
 
-# Build a HashTable for a custom data structure
 key = jax.random.PRNGKey(0)
 key, subkey = jax.random.split(key)
-hash_table: HashTable = HashTable.build(MyDataValue, 1, capacity=1000)
+hash_table: HashTable = HashTable.build(MyDataValue, seed=1, capacity=2 * batch_size)
 
-# Insert random data
-items_to_insert = MyDataValue.random((100,), key=subkey)
-hash_table, inserted_mask, _, _ = hash_table.parallel_insert(items_to_insert)
-print(f"HashTable: Inserted {jnp.sum(inserted_mask)} items. Current size: {hash_table.size}")
+items_to_insert = MyDataValue.random((batch_size,), key=subkey)
+active_mask = jnp.ones((batch_size,), dtype=jnp.bool_)
+_, _, probe = hash_table.lookup_parallel_with_probe(items_to_insert, filled=active_mask)
+hash_table, inserted_mask, _, idxs = hash_table.parallel_insert(
+    items_to_insert, filled=active_mask, probe=probe
+)
+_, founds = hash_table.lookup_parallel(items_to_insert, filled=active_mask, probe=probe)
+print(
+    f"HashTable: input={batch_size}, active={int(jnp.sum(active_mask))}, "
+    f"inserted={int(jnp.sum(inserted_mask))}, found={int(jnp.sum(founds))}, "
+    f"live_size={int(hash_table.size)}, slot_shape={hash_table.shape}"
+)
 
-# Lookup an item
-item_to_find = items_to_insert[0]
-_, found = hash_table.lookup(item_to_find)
-print(f"HashTable: Item found? {found}")
-
-# Parallel lookup for multiple items
-items_to_lookup = items_to_insert[:5]
-idxs, founds = hash_table.lookup_parallel(items_to_lookup)
-print(f"HashTable: Found {jnp.sum(founds)} out of {len(items_to_lookup)} items in parallel lookup.")
+# Single-item lookup (API behavior check, not a GPU workload)
+_, single_found = hash_table.lookup(items_to_insert[0])
+print(f"HashTable: single-item lookup found={bool(single_found)}")
 
 
 # --- Batched GPU Priority Queue (BGPQ) Example ---
 print("\n--- BGPQ Example ---")
 
-# Build a BGPQ with a specific batch size
+# batch_size % 128 == 0 aligns GPU/TPU lanes; 1,024+ is the GPU workload floor.
 key = jax.random.PRNGKey(1)
-pq_batch_size = 128
-priority_queue = BGPQ.build(
-    2000,
-    pq_batch_size,
-    MyDataValue,
-)
-print(
-    f"BGPQ: Built with max_size={priority_queue.max_size}, batch_size={priority_queue.batch_size}"
-)
-
-# Prepare a batch of keys and values to insert
+priority_queue = BGPQ.build(total_size=4 * batch_size, batch_size=batch_size, value_class=MyDataValue)
 key, subkey1, subkey2 = jax.random.split(key, 3)
-keys_to_insert = jax.random.uniform(subkey1, (pq_batch_size,)).astype(jnp.float32)
-values_to_insert = MyDataValue.random((pq_batch_size,), key=subkey2)
+keys_to_insert = jax.random.uniform(subkey1, (batch_size,), dtype=jnp.float32)
+values_to_insert = MyDataValue.random((batch_size,), key=subkey2)
 
-# Insert data
-priority_queue = BGPQ.insert(priority_queue, keys_to_insert, values_to_insert)
-print(f"BGPQ: Inserted a batch. Current size: {priority_queue.size}")
-
-# Delete a batch of minimums
-priority_queue, min_keys, _ = BGPQ.delete_mins(priority_queue)
+# Complete first batch requires no padding
+priority_queue = priority_queue.insert(keys_to_insert, values_to_insert)
+priority_queue, min_keys, _ = priority_queue.delete_mins()
 valid_mask = jnp.isfinite(min_keys)
-print(f"BGPQ: Deleted {jnp.sum(valid_mask)} items. Size after deletion: {priority_queue.size}")
+is_sorted = bool(jnp.all(min_keys[1:] >= min_keys[:-1]))
+print(
+    f"BGPQ: input={batch_size}, active={int(jnp.sum(valid_mask))}, "
+    f"capacity={priority_queue.max_size}, sorted={is_sorted}, "
+    f"min_key={float(min_keys[0]):.4f}, max_key={float(min_keys[-1]):.4f}, "
+    f"remaining={int(priority_queue.size)}"
+)
+
+
+# --- Stack & Queue Examples ---
+print("\n--- Stack & Queue Examples ---")
+
+stack = Stack.build(max_size=2 * batch_size, value_class=MyDataValue)
+stack = stack.push(items_to_insert)
+stack, popped = stack.pop(batch_size)
+print(
+    f"Stack: input={batch_size}, capacity={stack.max_size}, "
+    f"popped_shape={popped.shape}, remaining={int(stack.size)}, "
+    f"order_matches={bool(jnp.array_equal(popped.a, items_to_insert.a))}"
+)
+
+queue = Queue.build(max_size=2 * batch_size, value_class=MyDataValue)
+queue = queue.enqueue(items_to_insert)
+queue, dequeued = queue.dequeue(batch_size)
+print(
+    f"Queue: input={batch_size}, capacity={queue.max_size}, "
+    f"dequeued_shape={dequeued.shape}, remaining={int(queue.size)}, "
+    f"order_matches={bool(jnp.array_equal(dequeued.a, items_to_insert.a))}"
+)
 
 
 # --- Xtructure NumPy Operations Example ---
@@ -163,13 +183,13 @@ print("\n--- Xtructure NumPy Operations Example ---")
 data1 = MyDataValue.default((3,))
 data1 = data1.replace(
     a=jnp.array([1, 2, 3], dtype=jnp.uint8),
-    b=jnp.array([[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]]], dtype=jnp.uint32),
+    b=jnp.array([[[1, 2]], [[3, 4]], [[5, 6]]], dtype=jnp.uint32),
 )
 
 data2 = MyDataValue.default((2,))
 data2 = data2.replace(
     a=jnp.array([4, 5], dtype=jnp.uint8),
-    b=jnp.array([[[7.0, 8.0]], [[9.0, 10.0]]], dtype=jnp.uint32),
+    b=jnp.array([[[7, 8]], [[9, 10]]], dtype=jnp.uint32),
 )
 
 # Concatenate dataclasses
@@ -180,14 +200,14 @@ print(f"XNP: Concatenated shape: {concatenated.shape}")
 data3 = MyDataValue.default((3,))
 data3 = data3.replace(
     a=jnp.array([6, 7, 8], dtype=jnp.uint8),
-    b=jnp.array([[[11.0, 12.0]], [[13.0, 14.0]], [[15.0, 16.0]]], dtype=jnp.uint32),
+    b=jnp.array([[[11, 12]], [[13, 14]], [[15, 16]]], dtype=jnp.uint32),
 )
 stacked = xnp.stack([data1, data3])
 print(f"XNP: Stacked shape: {stacked.shape}")
 
 # Conditional operations
 condition = jnp.array([True, False, True])
-filtered = xnp.where(condition, data1, -1)
+filtered = jax.vmap(xnp.where)(condition, data1, data3)
 print(f"XNP: Conditional filtering: {filtered.a}")
 
 # Unique filtering
@@ -195,7 +215,7 @@ mask = xnp.unique_mask(data1)
 print(f"XNP: Unique mask: {mask}")
 
 # Take specific elements
-taken = xnp.take(data1, jnp.array([0, 2]))
+taken = xnp.take(data1, jnp.array([0, 2]), axis=0)
 print(f"XNP: Taken elements: {taken.a}")
 
 # Update values conditionally
@@ -204,7 +224,7 @@ condition = jnp.array([True, False])
 new_values = MyDataValue.default((2,))
 new_values = new_values.replace(
     a=jnp.array([99, 100], dtype=jnp.uint8),
-    b=jnp.array([[[99.0, 99.0]], [[100.0, 100.0]]], dtype=jnp.uint32),
+    b=jnp.array([[[99, 99]], [[100, 100]]], dtype=jnp.uint32),
 )
 updated = xnp.update_on_condition(data1, indices, condition, new_values)
 print(f"XNP: Updated elements: {updated.a}")
