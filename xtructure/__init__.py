@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from . import io as io
     from . import numpy as numpy
     from .bgpq.bgpq import BGPQ as BGPQ
+    from .block_pool.pool import BlockPool as BlockPool
     from .core.dataclass import base_dataclass as base_dataclass
     from .core.display import BatchDisplayOptions as BatchDisplayOptions
     from .core.field_descriptor_utils import clone_field_descriptor as clone_field_descriptor
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BGPQ",
     "BatchDisplayOptions",
+    "BlockPool",
     "HashTable",
     "HashIdx",
     "HashTableProbe",
@@ -49,6 +51,7 @@ __all__ = [
 _EXPORTS: dict[str, tuple[str, str | None]] = {
     "BGPQ": (".bgpq.bgpq", "BGPQ"),
     "BatchDisplayOptions": (".core.display", "BatchDisplayOptions"),
+    "BlockPool": (".block_pool.pool", "BlockPool"),
     "HashTable": (".hashtable.table", "HashTable"),
     "HashIdx": (".hashtable.types", "HashIdx"),
     "HashTableProbe": (".hashtable.types", "HashTableProbe"),
