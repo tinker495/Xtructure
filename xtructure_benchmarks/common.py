@@ -392,7 +392,8 @@ def run_python_trials(
     # Warmup
     for _ in range(max(1, warmup)):
         state = setup() if setup is not None else None
-        _run_once(state)
+        result = _run_once(state)
+        del result, state
         gc.collect()
 
     durations: List[float] = []
@@ -417,9 +418,10 @@ def run_python_trials(
 
             state = setup() if setup is not None else None
             start = time.perf_counter()
-            _run_once(state)
+            result = _run_once(state)
             end = time.perf_counter()
             durations.append(end - start)
+            del result, state
     finally:
         if disable_gc and gc_was_enabled:
             gc.enable()
@@ -516,6 +518,8 @@ def run_linear_container_benchmarks(
 
         # Build the populated host baseline container outside the timer so remove latency
         # excludes initial container construction and matches JAX's pre-filled container.
+        # Consistent with benchmark_heapq_delete, remove-side e2e only adds D2H transfer
+        # on JAX because the pre-populated host Python container already returns host items.
         remove_durations = run_python_trials(
             lambda py_container: python_remove(py_container, batch_size),
             trials=trials,
