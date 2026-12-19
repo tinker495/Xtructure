@@ -81,12 +81,21 @@ def _hashtable_build_jit(
         fingerprints=fingerprints,
         max_probes=int(max_probes),
         key_spec=key_spec,
+        _requires_x64=any(dtype.itemsize == 8 for dtype in dtypes),
     )
 
 
 @base_dataclass(
     frozen=True,
-    static_fields=("seed", "capacity", "_capacity", "bucket_size", "max_probes", "key_spec"),
+    static_fields=(
+        "seed",
+        "capacity",
+        "_capacity",
+        "bucket_size",
+        "max_probes",
+        "key_spec",
+        "_requires_x64",
+    ),
 )
 class HashTable:
     """
@@ -105,6 +114,7 @@ class HashTable:
     fingerprints: jax.Array
     max_probes: int
     key_spec: ItemSpec
+    _requires_x64: bool
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -129,6 +139,8 @@ class HashTable:
     def _check_keys(
         self, keys: Any, *, batched: bool, probe: HashTableProbe | None = None
     ) -> tuple[int, ...]:
+        if self._requires_x64 and not jax.config.x64_enabled:
+            raise TypeError("HashTable with 64-bit keys requires JAX x64 mode during use.")
         shape = self.key_spec.batch_shape_for(keys, op_name="HashTable")
         if len(shape) != int(batched):
             expected = "a 1D batch" if batched else "a single item"

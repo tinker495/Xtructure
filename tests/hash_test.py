@@ -793,3 +793,20 @@ def test_mixed_keys_keep_batch_axis_across_zero_leaf_components():
     assert bool(jnp.all(table.lookup_parallel(batch)[1]))
     _, found = table.lookup((Metadata(), jnp.uint32(0)))
     assert bool(found)
+
+
+def test_hashtable_rejects_narrowing_after_x64_mode_change():
+    # Author: tinker495. A matching host dtype can still narrow at dispatch if
+    # x64 changes after build. The original high bits must remain addressable.
+    keys = np.arange(1024, dtype=np.int64) + 2**32
+    with jax.enable_x64():
+        table = HashTable.build(jax.ShapeDtypeStruct((), jnp.int64), 1, 1024)
+        table, inserted, _, idx = table.parallel_insert(keys)
+        assert bool(jnp.all(inserted))
+    with jax.enable_x64(False):
+        with pytest.raises(TypeError, match="x64"):
+            table.lookup_parallel(keys)
+        with pytest.raises(TypeError, match="x64"):
+            table.insert(keys[0])
+    with jax.enable_x64():
+        assert jnp.array_equal(table[idx], keys)

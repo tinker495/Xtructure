@@ -5,8 +5,8 @@ accepts an `Xtructurable` class, a `jax.ShapeDtypeStruct` for one array key,
 or a non-empty PyTree combining both. A specification describes **one key**.
 For parallel operations add one leading batch axis of the same length to every leaf.
 Match the structure, dtypes and per-item shapes on every call. A key needs
-at least one array leaf. Enable JAX x64 mode before building a table for
-64-bit keys.
+at least one array leaf. Keep JAX x64 mode enabled while building and using
+a table with 64-bit keys.
 
 ## Keys and slots
 
