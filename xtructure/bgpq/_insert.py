@@ -30,23 +30,32 @@ _SORT_BEFORE_MERGE_MIN_BATCH = 8_192
 _SORT_BEFORE_MERGE_MAX_BATCH = 131_072
 
 
-def _pad_batch_payload(val: Any, pad_after: int, *, op_name: str) -> Any:
+def _prepare_batch_payload(val: Any, pad_after: int, *, op_name: str) -> Any:
+    """Validate payload leaves and pad only when the incoming block is shorter than batch_size."""
     leaves, treedef = require_non_empty_payload(val, op_name)
-    padded: list[Any] = []
+    prepared: list[Any] = []
     for leaf in leaves:
         if leaf is None:
             raise TypeError(f"`{op_name}` does not support `None` payload leaves.")
         if isinstance(leaf, Xtructurable):
-            padded.append(pad(leaf, (0, pad_after)))
+            if pad_after == 0:
+                # Preserve Xtructurable invariant validation without running a zero-width pad.
+                _ = leaf.structured_type
+                prepared.append(leaf)
+            else:
+                prepared.append(pad(leaf, (0, pad_after)))
         else:
             arr = jnp.asarray(leaf)
             if arr.ndim < 1:
                 raise ValueError(
                     f"`{op_name}` array leaf must be at least 1D, got shape {arr.shape}."
                 )
-            pad_spec = ((0, pad_after),) + ((0, 0),) * (arr.ndim - 1)
-            padded.append(jnp.pad(arr, pad_spec, mode="constant", constant_values=0))
-    return jax.tree_util.tree_unflatten(treedef, padded)
+            if pad_after == 0:
+                prepared.append(arr)
+            else:
+                pad_spec = ((0, pad_after),) + ((0, 0),) * (arr.ndim - 1)
+                prepared.append(jnp.pad(arr, pad_spec, mode="constant", constant_values=0))
+    return jax.tree_util.tree_unflatten(treedef, prepared)
 
 
 def _supports_mosaic_cuda(dtype: Any) -> bool:
@@ -196,21 +205,23 @@ def _bgpq_merge_buffer_jit(heap: Any, blockk: jax.Array, blockv: Any):
     return heap, blockk, blockv, buffer_overflow
 
 
-@partial(jax.jit, static_argnums=(2))
-def _bgpq_make_batched_jit(key: chex.Array, val: Any, batch_size: int):
+@partial(jax.jit, static_argnums=(2, 3))
+def _bgpq_make_batched_jit(
+    key: chex.Array,
+    val: Any,
+    batch_size: int,
+    op_name: str = "BGPQ.make_batched",
+):
+    key = jnp.asarray(key)
+    if key.ndim != 1:
+        raise ValueError(f"`{op_name}` expects 1D keys, got shape {key.shape}.")
     n = key.shape[0]
-    # Pad arrays to match batch size
-    key = jnp.pad(key, (0, batch_size - n), mode="constant", constant_values=jnp.inf)
-    val = _pad_batch_payload(val, batch_size - n, op_name="BGPQ.make_batched")
-    return key, val
-
-
-@jax.jit
-def _bgpq_make_batched_like_jit(heap: Any, key: chex.Array, val: Any):
-    batch_size = int(heap.batch_size)
-    n = key.shape[0]
-    key = jnp.pad(key, (0, batch_size - n), mode="constant", constant_values=jnp.inf)
-    val = _pad_batch_payload(val, batch_size - n, op_name="BGPQ.make_batched_like")
+    pad_after = batch_size - n
+    if pad_after < 0:
+        raise ValueError(f"`{op_name}` key length {n} exceeds batch_size {batch_size}.")
+    val = _prepare_batch_payload(val, pad_after, op_name=op_name)
+    if pad_after > 0:
+        key = jnp.pad(key, (0, pad_after), mode="constant", constant_values=jnp.inf)
     return key, val
 
 
