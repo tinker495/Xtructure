@@ -8,6 +8,8 @@ Match the structure, dtypes and per-item shapes on every call. A key needs
 at least one array leaf. Keep JAX x64 mode enabled while building and using
 a table with 64-bit keys.
 
+GPU workload validation starts at `1,024` input keys per batched operation (standard sweep: `1,024`, `4,096`, `16,384`; see [`xtructure_benchmarks/README.md`](https://github.com/tinker495/Xtructure/blob/main/xtructure_benchmarks/README.md)). Report the input batch size, active count after masking, and live stored keys separately from storage capacity (`capacity` and `table.shape`). Single-item `lookup`/`insert` calls check API semantics rather than GPU workload throughput; the public API still accepts any valid batch length.
+
 ## Keys and slots
 
 ```python
@@ -23,28 +25,34 @@ class Level(Xtructurable):
     value: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint8)]
 
 
-n = 1024
+batch_size = 1024
+capacity = 2 * batch_size
 point = jax.ShapeDtypeStruct((2,), jnp.int32)
-by_level = HashTable.build(Level, seed=7, capacity=n)
-by_point = HashTable.build(point, seed=7, capacity=n)
-table = HashTable.build({"level": Level, "point": point}, seed=7, capacity=n)
+by_level = HashTable.build(Level, seed=7, capacity=capacity)
+by_point = HashTable.build(point, seed=7, capacity=capacity)
+table = HashTable.build({"level": Level, "point": point}, seed=7, capacity=capacity)
 
 states = {
-    "level": Level(value=jnp.zeros(n, dtype=jnp.uint8)),
-    "point": jnp.arange(2 * n, dtype=jnp.int32).reshape(n, 2),
+    "level": Level(value=jnp.zeros(batch_size, dtype=jnp.uint8)),
+    "point": jnp.arange(2 * batch_size, dtype=jnp.int32).reshape(batch_size, 2),
 }
-_, found, probe = table.lookup_parallel_with_probe(states)
-table, inserted, present, idx = table.parallel_insert(states, probe=probe)
-print(table.shape, int(table.size))  # (2056,) 1024
-print(int(inserted.sum()))  # 1024
-print(table[idx]["point"].shape)  # (1024, 2)
+active = jnp.ones((batch_size,), dtype=jnp.bool_)
+_, found_before, probe = table.lookup_parallel_with_probe(states, filled=active)
+table, inserted, present, idx = table.parallel_insert(states, filled=active, probe=probe)
+print(
+    f"HashTable: input={batch_size}, active={int(jnp.sum(active))}, "
+    f"inserted={int(jnp.sum(inserted))}, present={int(jnp.sum(present))}, "
+    f"live_size={int(table.size)}, capacity={capacity}, slot_shape={table.shape}"
+)
+print(f"Gathered batch shape: {table[idx]['point'].shape}")  # (1024, 2)
 
+# Single-item lookup and insert (API behavior check, not a GPU workload)
 key = jax.tree.map(lambda leaf: leaf[0], states)
 slot, found = table.lookup(key)
 if found:
-    print(table[slot]["point"].tolist())  # [0, 1]
+    print(f"Single-item lookup: point={table[slot]['point'].tolist()}")  # [0, 1]
 table, inserted_again, _ = table.insert(key)
-print(bool(inserted_again))  # False
+print(f"Single-item duplicate insert: inserted={bool(inserted_again)}")  # False
 ```
 
 - `capacity` is the requested number of keys. The table rounds the target
@@ -87,10 +95,10 @@ table snapshot. When slicing or permuting states, apply the same operation
 to all slot leaves with `jax.tree.map`. Resolve again after modifying the table.
 
 ```python
-active = jnp.ones(n, dtype=jnp.bool_)
+active = jnp.ones(batch_size, dtype=jnp.bool_)
 _, found, slots = table.resolve_parallel(states, active)
 updated, inserted, present, idx = table.parallel_insert_resolved(states, slots, active)
-print(int(present.sum()))  # 1024
+print(f"Resolved insert: active={int(active.sum())}, present={int(present.sum())}")  # 1024
 ```
 
 ## Floating-point keys
