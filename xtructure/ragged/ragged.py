@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -21,22 +21,35 @@ RAGGED_INDEX_DTYPE = jnp.int32
 _MAX_INDEX = int(np.iinfo(np.int32).max)
 
 
+def _resolve_max_nnz(max_nnz: int | None, default: int) -> int:
+    if max_nnz is not None:
+        if isinstance(max_nnz, bool):
+            raise TypeError(f"`max_nnz` must be an integer or None, got {max_nnz!r}.")
+        resolved = operator.index(max_nnz)
+    else:
+        resolved = default
+    if resolved < 0 or resolved > _MAX_INDEX:
+        raise ValueError(f"`max_nnz` must be in [0, {_MAX_INDEX}], got {resolved}.")
+    return resolved
+
+
 def _dense_offsets_and_sizes(
     lengths: jax.Array, max_nnz: int
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Compute dense CSR ``(offsets, sizes, total_size)`` clipped to ``max_nnz``."""
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute dense CSR ``(offsets, sizes, total_size, overflow)`` clipped to ``max_nnz``."""
     if lengths.shape[0] == 0:
         empty = jnp.zeros((0,), dtype=RAGGED_INDEX_DTYPE)
-        return empty, empty, RAGGED_INDEX_DTYPE(0)
+        return empty, empty, RAGGED_INDEX_DTYPE(0), jnp.bool_(False)
     clipped = jnp.maximum(lengths.astype(RAGGED_INDEX_DTYPE), RAGGED_INDEX_DTYPE(0))
     raw_ends = jnp.cumsum(clipped, dtype=RAGGED_INDEX_DTYPE)
     raw_starts = raw_ends - clipped
     cap = RAGGED_INDEX_DTYPE(max_nnz)
+    overflow = raw_ends[-1] > cap
     offsets = jnp.minimum(raw_starts, cap)
     ends = jnp.minimum(raw_ends, cap)
     sizes = ends - offsets
     total_size = jnp.sum(sizes, dtype=RAGGED_INDEX_DTYPE)
-    return offsets, sizes, total_size
+    return offsets, sizes, total_size, overflow
 
 
 def _segment_ids_from_offsets_sizes(
@@ -98,7 +111,7 @@ def _ragged_build_jit(
 @partial(jax.jit, static_argnums=(2,))
 def _ragged_from_padded_jit(
     padded_values: Xtructurable, lengths: jax.Array, max_nnz: int
-) -> "RaggedArray":
+) -> tuple["RaggedArray", jax.Array]:
     num_segments, max_len = padded_values.shape
     clipped_lengths = jnp.clip(
         lengths.astype(RAGGED_INDEX_DTYPE),
@@ -110,16 +123,71 @@ def _ragged_from_padded_jit(
     ).reshape((num_segments * max_len,))
     flat_vals = padded_values.reshape((num_segments * max_len,))
     compacted, _ = xnp.compact(flat_vals, mask, size=max_nnz)
-    offsets, sizes, total_size = _dense_offsets_and_sizes(clipped_lengths, max_nnz)
-    return RaggedArray(
-        max_nnz=max_nnz,
-        num_segments=num_segments,
-        value_class=type(padded_values),
-        values=compacted,
-        offsets=offsets,
-        sizes=sizes,
-        total_size=total_size,
+    offsets, sizes, total_size, overflow = _dense_offsets_and_sizes(clipped_lengths, max_nnz)
+    return (
+        RaggedArray(
+            max_nnz=max_nnz,
+            num_segments=num_segments,
+            value_class=type(padded_values),
+            values=compacted,
+            offsets=offsets,
+            sizes=sizes,
+            total_size=total_size,
+        ),
+        overflow,
     )
+
+
+@partial(jax.jit, static_argnums=(2,))
+def _ragged_from_2d_mask_jit(
+    values_2d: Xtructurable, mask_2d: jax.Array, max_nnz: int
+) -> tuple["RaggedArray", jax.Array]:
+    """Pack row-ordered 2D masked values into dense CSR in O(B*A) without sorting."""
+    num_segments, max_len = values_2d.shape
+    mask_bool = jnp.asarray(mask_2d, dtype=jnp.bool_)
+    lengths = jnp.sum(mask_bool, axis=1, dtype=RAGGED_INDEX_DTYPE)
+    offsets, sizes, total_size, overflow = _dense_offsets_and_sizes(lengths, max_nnz)
+    flat_mask = mask_bool.reshape((num_segments * max_len,))
+    flat_vals = values_2d.reshape((num_segments * max_len,))
+    compacted, _ = xnp.compact(flat_vals, flat_mask, size=max_nnz)
+    return (
+        RaggedArray(
+            max_nnz=max_nnz,
+            num_segments=num_segments,
+            value_class=type(values_2d),
+            values=compacted,
+            offsets=offsets,
+            sizes=sizes,
+            total_size=total_size,
+        ),
+        overflow,
+    )
+
+
+def _compact_2d_mask_coords(
+    mask_2d: jax.Array, max_nnz: int
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compact active ``(row, col)`` pairs from a 2D bool mask in O(B*A) without sorting."""
+    num_segments, max_len = mask_2d.shape
+    mask_bool = jnp.asarray(mask_2d, dtype=jnp.bool_)
+    lengths = jnp.sum(mask_bool, axis=1, dtype=RAGGED_INDEX_DTYPE)
+    offsets, sizes, total_size, overflow = _dense_offsets_and_sizes(lengths, max_nnz)
+    if max_nnz == 0 or num_segments == 0 or max_len == 0:
+        zeros = jnp.zeros((max_nnz,), dtype=RAGGED_INDEX_DTYPE)
+        active = jnp.zeros((max_nnz,), dtype=jnp.bool_)
+        return zeros, zeros, active, offsets, sizes, total_size, overflow
+
+    flat_mask = mask_bool.reshape((num_segments * max_len,))
+    flat_idx = jnp.arange(num_segments * max_len, dtype=RAGGED_INDEX_DTYPE)
+    packed_flat, _ = xnp.compact(
+        flat_idx, flat_mask, size=max_nnz, fill_value=RAGGED_INDEX_DTYPE(0)
+    )
+    active = jnp.arange(max_nnz, dtype=RAGGED_INDEX_DTYPE) < total_size
+    safe_flat = jnp.where(active, packed_flat, RAGGED_INDEX_DTYPE(0))
+    width = RAGGED_INDEX_DTYPE(max_len)
+    row_idx = safe_flat // width
+    col_idx = safe_flat % width
+    return row_idx, col_idx, active, offsets, sizes, total_size, overflow
 
 
 @partial(jax.jit, static_argnums=(2, 3))
@@ -129,7 +197,7 @@ def _ragged_from_segment_ids_jit(
     num_segments: int,
     max_nnz: int,
     valid: jax.Array | None = None,
-) -> "RaggedArray":
+) -> tuple["RaggedArray", jax.Array]:
     n = values.shape[0]
     seg = segment_ids.astype(RAGGED_INDEX_DTYPE)
     active = (seg >= RAGGED_INDEX_DTYPE(0)) & (seg < RAGGED_INDEX_DTYPE(num_segments))
@@ -152,18 +220,21 @@ def _ragged_from_segment_ids_jit(
         counts = jnp.bincount(masked_seg, length=num_segments + 1)[:num_segments].astype(
             RAGGED_INDEX_DTYPE
         )
-    offsets, sizes, total_size = _dense_offsets_and_sizes(counts, max_nnz)
+    offsets, sizes, total_size, overflow = _dense_offsets_and_sizes(counts, max_nnz)
     if max_nnz > 0:
         keep = jnp.arange(max_nnz, dtype=RAGGED_INDEX_DTYPE) < total_size
         resized = _mask_values_by_slot(resized, value_class, keep)
-    return RaggedArray(
-        max_nnz=max_nnz,
-        num_segments=num_segments,
-        value_class=value_class,
-        values=resized,
-        offsets=offsets,
-        sizes=sizes,
-        total_size=total_size,
+    return (
+        RaggedArray(
+            max_nnz=max_nnz,
+            num_segments=num_segments,
+            value_class=value_class,
+            values=resized,
+            offsets=offsets,
+            sizes=sizes,
+            total_size=total_size,
+        ),
+        overflow,
     )
 
 
@@ -215,7 +286,7 @@ def _ragged_slice_segment_jit(
 @partial(jax.jit, static_argnums=(2,))
 def _ragged_gather_segments_jit(
     ragged: "RaggedArray", seg_indices: jax.Array, out_max_nnz: int
-) -> "RaggedArray":
+) -> tuple["RaggedArray", jax.Array]:
     m = seg_indices.shape[0]
     if m == 0 or ragged.num_segments == 0:
         sel_offsets = jnp.zeros((m,), dtype=RAGGED_INDEX_DTYPE)
@@ -228,7 +299,7 @@ def _ragged_gather_segments_jit(
         sel_offsets = jnp.where(in_bounds, ragged.offsets[safe_idx], RAGGED_INDEX_DTYPE(0))
         sel_sizes = jnp.where(in_bounds, ragged.sizes[safe_idx], RAGGED_INDEX_DTYPE(0))
 
-    out_offsets, out_sizes, out_total = _dense_offsets_and_sizes(sel_sizes, out_max_nnz)
+    out_offsets, out_sizes, out_total, overflow = _dense_offsets_and_sizes(sel_sizes, out_max_nnz)
     if out_max_nnz == 0 or m == 0 or ragged.max_nnz == 0:
         out_vals = ragged.value_class.default((out_max_nnz,))
     else:
@@ -243,14 +314,17 @@ def _ragged_gather_segments_jit(
         safe_src = jnp.where(active, src, RAGGED_INDEX_DTYPE(0))
         gathered = ragged.values._map_data(lambda v: v[safe_src])
         out_vals = _mask_values_by_slot(gathered, ragged.value_class, active)
-    return RaggedArray(
-        max_nnz=out_max_nnz,
-        num_segments=m,
-        value_class=ragged.value_class,
-        values=out_vals,
-        offsets=out_offsets,
-        sizes=out_sizes,
-        total_size=out_total,
+    return (
+        RaggedArray(
+            max_nnz=out_max_nnz,
+            num_segments=m,
+            value_class=ragged.value_class,
+            values=out_vals,
+            offsets=out_offsets,
+            sizes=out_sizes,
+            total_size=out_total,
+        ),
+        overflow,
     )
 
 
@@ -311,14 +385,39 @@ class RaggedArray:
             total_size=jnp.sum(size_arr, dtype=RAGGED_INDEX_DTYPE),
         )
 
+    @overload
     @staticmethod
     def from_padded(
         padded_values: Xtructurable,
         lengths: ArrayLike,
         *,
         max_nnz: int | None = None,
-    ) -> "RaggedArray":
-        """Compress a 2D-batched ``(num_segments, max_len)`` table and ``lengths`` into CSR."""
+        return_overflow: Literal[False] = False,
+    ) -> "RaggedArray": ...
+
+    @overload
+    @staticmethod
+    def from_padded(
+        padded_values: Xtructurable,
+        lengths: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+        return_overflow: Literal[True],
+    ) -> tuple["RaggedArray", jax.Array]: ...
+
+    @staticmethod
+    def from_padded(
+        padded_values: Xtructurable,
+        lengths: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+        return_overflow: bool = False,
+    ) -> "RaggedArray | tuple[RaggedArray, jax.Array]":
+        """Compress a 2D-batched ``(num_segments, max_len)`` table and ``lengths`` into CSR.
+
+        Pass ``return_overflow=True`` to also receive a boolean scalar indicating
+        whether total clipped lengths exceeded ``max_nnz``.
+        """
         if not isinstance(padded_values, Xtructurable):
             raise TypeError("`padded_values` must be an Xtructurable instance.")
         if padded_values.structured_type != StructuredType.BATCHED or len(padded_values.shape) != 2:
@@ -329,15 +428,102 @@ class RaggedArray:
         len_arr = jnp.asarray(lengths)
         if len_arr.ndim != 1 or len_arr.shape[0] != num_segments:
             raise ValueError(f"`lengths` shape {len_arr.shape} must match ({num_segments},).")
-        if max_nnz is not None:
-            if isinstance(max_nnz, bool):
-                raise TypeError(f"`max_nnz` must be an integer or None, got {max_nnz!r}.")
-            resolved_cap = operator.index(max_nnz)
-        else:
-            resolved_cap = num_segments * max_len
-        if resolved_cap < 0 or resolved_cap > _MAX_INDEX:
-            raise ValueError(f"`max_nnz` must be in [0, {_MAX_INDEX}], got {resolved_cap}.")
-        return _ragged_from_padded_jit(padded_values, len_arr, resolved_cap)
+        resolved_cap = _resolve_max_nnz(max_nnz, num_segments * max_len)
+        ragged, overflow = _ragged_from_padded_jit(padded_values, len_arr, resolved_cap)
+        return (ragged, overflow) if return_overflow else ragged
+
+    @staticmethod
+    def from_2d_mask(
+        values_2d: Xtructurable,
+        mask_2d: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+    ) -> tuple["RaggedArray", jax.Array]:
+        """Pack row-ordered 2D masked ``Xtructurable`` values into dense CSR in O(B*A).
+
+        Uses a single prefix-sum compaction (``xnp.compact``) with zero sorting and
+        always returns ``(ragged, overflow)`` so callers handle capacity exceedance
+        explicitly (e.g., chunked or dense fallback) rather than silently truncating.
+        """
+        if not isinstance(values_2d, Xtructurable):
+            raise TypeError("`values_2d` must be an Xtructurable instance.")
+        if values_2d.structured_type != StructuredType.BATCHED or len(values_2d.shape) != 2:
+            raise ValueError(f"`values_2d` must have a 2D batch shape, got {values_2d.shape}.")
+        mask_arr = jnp.asarray(mask_2d, dtype=jnp.bool_)
+        if mask_arr.shape != values_2d.shape:
+            raise ValueError(
+                f"`mask_2d` shape {mask_arr.shape} must match `values_2d` shape {values_2d.shape}."
+            )
+        num_segments, max_len = values_2d.shape
+        resolved_cap = _resolve_max_nnz(max_nnz, num_segments * max_len)
+        return _ragged_from_2d_mask_jit(values_2d, mask_arr, resolved_cap)
+
+    @staticmethod
+    def from_2d_mask_with(
+        mask_2d: ArrayLike,
+        value_fn: Callable[[jax.Array, jax.Array, jax.Array], Xtructurable],
+        *,
+        max_nnz: int | None = None,
+    ) -> tuple["RaggedArray", jax.Array]:
+        """Compact active ``(row_idx, col_idx)`` coordinates from ``mask_2d`` and materialize values.
+
+        Avoids allocating a dense ``(num_segments, max_len)`` value tensor: compacts only
+        active ``int32`` coordinates in O(B*A) with zero sorting, invokes
+        ``value_fn(row_idx, col_idx, active)`` on the ``(max_nnz,)`` packed coordinates,
+        masks inactive tail slots to ``default()``, and returns ``(ragged, overflow)``.
+        """
+        mask_arr = jnp.asarray(mask_2d, dtype=jnp.bool_)
+        if mask_arr.ndim != 2:
+            raise ValueError(f"`mask_2d` must be 2D, got shape {mask_arr.shape}.")
+        num_segments, max_len = mask_arr.shape
+        resolved_cap = _resolve_max_nnz(max_nnz, num_segments * max_len)
+        row_idx, col_idx, active, offsets, sizes, total_size, overflow = _compact_2d_mask_coords(
+            mask_arr, resolved_cap
+        )
+        values = value_fn(row_idx, col_idx, active)
+        if not isinstance(values, Xtructurable):
+            raise TypeError("`value_fn` must return an Xtructurable instance.")
+        if values.structured_type != StructuredType.BATCHED or values.shape != (resolved_cap,):
+            raise ValueError(f"`value_fn` must return shape ({resolved_cap},), got {values.shape}.")
+        value_class = type(values)
+        if resolved_cap > 0:
+            values = _mask_values_by_slot(values, value_class, active)
+        return (
+            RaggedArray(
+                max_nnz=resolved_cap,
+                num_segments=num_segments,
+                value_class=value_class,
+                values=values,
+                offsets=offsets,
+                sizes=sizes,
+                total_size=total_size,
+            ),
+            overflow,
+        )
+
+    @overload
+    @staticmethod
+    def from_segment_ids(
+        values: Xtructurable,
+        segment_ids: ArrayLike,
+        num_segments: int,
+        *,
+        valid: ArrayLike | None = None,
+        max_nnz: int | None = None,
+        return_overflow: Literal[False] = False,
+    ) -> "RaggedArray": ...
+
+    @overload
+    @staticmethod
+    def from_segment_ids(
+        values: Xtructurable,
+        segment_ids: ArrayLike,
+        num_segments: int,
+        *,
+        valid: ArrayLike | None = None,
+        max_nnz: int | None = None,
+        return_overflow: Literal[True],
+    ) -> tuple["RaggedArray", jax.Array]: ...
 
     @staticmethod
     def from_segment_ids(
@@ -347,8 +533,13 @@ class RaggedArray:
         *,
         valid: ArrayLike | None = None,
         max_nnz: int | None = None,
-    ) -> "RaggedArray":
-        """Pack unordered 1D ``values`` into dense CSR using ``segment_ids``."""
+        return_overflow: bool = False,
+    ) -> "RaggedArray | tuple[RaggedArray, jax.Array]":
+        """Pack unordered 1D ``values`` into dense CSR using ``segment_ids``.
+
+        Pass ``return_overflow=True`` to also receive a boolean scalar indicating
+        whether total valid in-range items exceeded ``max_nnz``.
+        """
         if not isinstance(values, Xtructurable):
             raise TypeError("`values` must be an Xtructurable instance.")
         if values.structured_type != StructuredType.BATCHED or len(values.shape) != 1:
@@ -370,15 +561,11 @@ class RaggedArray:
                 raise ValueError(f"`valid` shape {valid_arr.shape} must match ({n},).")
         else:
             valid_arr = None
-        if max_nnz is not None:
-            if isinstance(max_nnz, bool):
-                raise TypeError(f"`max_nnz` must be an integer or None, got {max_nnz!r}.")
-            resolved_cap = operator.index(max_nnz)
-        else:
-            resolved_cap = n
-        if resolved_cap < 0 or resolved_cap > _MAX_INDEX:
-            raise ValueError(f"`max_nnz` must be in [0, {_MAX_INDEX}], got {resolved_cap}.")
-        return _ragged_from_segment_ids_jit(values, seg_arr, nseg, resolved_cap, valid_arr)
+        resolved_cap = _resolve_max_nnz(max_nnz, n)
+        ragged, overflow = _ragged_from_segment_ids_jit(
+            values, seg_arr, nseg, resolved_cap, valid_arr
+        )
+        return (ragged, overflow) if return_overflow else ragged
 
     def segment_ids(self) -> jax.Array:
         """Return ``int32[max_nnz]`` segment IDs, marking gaps and inactive slots as ``num_segments``."""
@@ -409,24 +596,46 @@ class RaggedArray:
             raise ValueError(f"`seg_idx` must be a scalar, got shape {idx_arr.shape}.")
         return _ragged_slice_segment_jit(self, idx_arr, ml)
 
+    @overload
     def gather_segments(
-        self, seg_indices: ArrayLike, *, max_nnz: int | None = None
-    ) -> "RaggedArray":
-        """Gather selected segments in order into a dense ``RaggedArray``."""
+        self,
+        seg_indices: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+        return_overflow: Literal[False] = False,
+    ) -> "RaggedArray": ...
+
+    @overload
+    def gather_segments(
+        self,
+        seg_indices: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+        return_overflow: Literal[True],
+    ) -> tuple["RaggedArray", jax.Array]: ...
+
+    def gather_segments(
+        self,
+        seg_indices: ArrayLike,
+        *,
+        max_nnz: int | None = None,
+        return_overflow: bool = False,
+    ) -> "RaggedArray | tuple[RaggedArray, jax.Array]":
+        """Gather selected segments in order into a dense ``RaggedArray``.
+
+        Pass ``return_overflow=True`` to also receive a boolean scalar indicating
+        whether total gathered segment sizes exceeded ``max_nnz``.
+        """
         idx_arr = jnp.asarray(seg_indices)
         if idx_arr.ndim != 1:
             raise ValueError(f"`seg_indices` must be 1D, got shape {idx_arr.shape}.")
         if not jnp.issubdtype(idx_arr.dtype, jnp.integer):
             raise TypeError(f"`seg_indices` must have an integer dtype, got {idx_arr.dtype}.")
-        if max_nnz is not None:
-            if isinstance(max_nnz, bool):
-                raise TypeError(f"`max_nnz` must be an integer or None, got {max_nnz!r}.")
-            out_cap = operator.index(max_nnz)
-        else:
-            out_cap = self.max_nnz
-        if out_cap < 0 or out_cap > _MAX_INDEX:
-            raise ValueError(f"`max_nnz` must be in [0, {_MAX_INDEX}], got {out_cap}.")
-        return _ragged_gather_segments_jit(self, idx_arr.astype(RAGGED_INDEX_DTYPE), out_cap)
+        out_cap = _resolve_max_nnz(max_nnz, self.max_nnz)
+        ragged, overflow = _ragged_gather_segments_jit(
+            self, idx_arr.astype(RAGGED_INDEX_DTYPE), out_cap
+        )
+        return (ragged, overflow) if return_overflow else ragged
 
     def compact(self) -> "RaggedArray":
         """Remove internal gaps and return a densely packed CSR ``RaggedArray``."""
@@ -452,7 +661,7 @@ class RaggedArray:
         sorted_keys, sorted_vals = xnp.segmented_sort(
             keys_arr, self.values, seg_ids, descending=descending, stable=stable
         )
-        new_offsets, new_sizes, new_total = _dense_offsets_and_sizes(self.sizes, self.max_nnz)
+        new_offsets, new_sizes, new_total, _ = _dense_offsets_and_sizes(self.sizes, self.max_nnz)
         if self.max_nnz > 0:
             keep = jnp.arange(self.max_nnz, dtype=RAGGED_INDEX_DTYPE) < new_total
             sorted_vals = _mask_values_by_slot(sorted_vals, self.value_class, keep)
