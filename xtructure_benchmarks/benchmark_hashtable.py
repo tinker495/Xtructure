@@ -52,6 +52,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
     check_system_load()
 
     results = build_results_envelope(plan)
+    results["batch_metadata"] = []
     load_factor_inverse = 1.5  # Keep load factor constant across batch sizes
 
     print("Running HashTable Benchmarks...")
@@ -147,6 +148,19 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
 
         results["python"].setdefault("insert_ops_per_sec", []).append(best_python_insert_stats)
         results["python"].setdefault("lookup_ops_per_sec", []).append(python_lookup_stats)
+        results["batch_metadata"].append(
+            {
+                "batch_size": batch_size,
+                "requested_capacity": table_size,
+                "allocated_slots": int(xtructure_table.shape[0]),
+                "bucket_size": int(xtructure_table.bucket_size),
+                "initial_occupancy": {
+                    "insert": 0,
+                    "lookup": int(table_with_data.size),
+                },
+                "active_items": batch_size,
+            }
+        )
 
     # Validate and save results to the package results directory
     validate_results_schema(results)
