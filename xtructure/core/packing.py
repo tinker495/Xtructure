@@ -289,7 +289,7 @@ def read_items(
         raise ValueError("num_items must be non-negative")
     width = row_spec(value_class).row_bytes
     if num_items == 0:
-        return unpack_rows(value_class, jnp.empty((0, width), dtype=jnp.uint8))
+        return unpack_items(value_class, jnp.empty((0, width), dtype=jnp.uint8))
     default_val = _default_row_value(value_class)
     if capacity == 0:
         return unpack_items(value_class, jnp.broadcast_to(default_val, (num_items, width)))
@@ -313,6 +313,33 @@ def read_items(
         pad = jnp.broadcast_to(default_val, (num_items - read_n, width))
         rows = jnp.concatenate((rows, pad), axis=0)
     return unpack_items(value_class, rows)
+
+
+def read_bounded_items(
+    value_class: type[Xtructurable],
+    capacity: int,
+    store: jax.Array,
+    live_start: jax.Array,
+    live_count: jax.Array,
+    num_items: int,
+    *,
+    from_end: bool,
+) -> tuple[Xtructurable, jax.Array]:
+    """Read up to ``num_items`` live items from either end and return ``(items, valid_count)``."""
+    if num_items < 0:
+        raise ValueError("num_items must be non-negative")
+    valid_count = jnp.minimum(live_count, SIZE_DTYPE(min(num_items, capacity)))
+    start = live_start + live_count - valid_count if from_end else live_start
+    items = read_items(
+        value_class,
+        capacity,
+        store,
+        start.astype(jnp.int32),
+        valid_count.astype(jnp.int32),
+        num_items,
+        may_exceed_end=not from_end,
+    )
+    return items, valid_count
 
 
 def normalize_scalar_index(idx: int | jax.Array, capacity: int) -> jax.Array:

@@ -9,8 +9,8 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..core.packing import (
     normalize_scalar_index,
     packed_default_store,
+    read_bounded_items,
     read_item_at,
-    read_items,
     write_items,
 )
 from ..core.protocol import Xtructurable
@@ -32,43 +32,30 @@ def _clamped_bounds(queue) -> tuple[jax.Array, jax.Array]:
     return head, tail
 
 
-@partial(jax.jit, static_argnums=(1,))
-def _queue_dequeue_jit(queue, num_items: int = 1):
-    if num_items < 0:
-        raise ValueError("num_items must be non-negative")
+def _queue_read(queue, num_items: int) -> tuple[Xtructurable, jax.Array]:
     head, tail = _clamped_bounds(queue)
-    valid_count = jnp.minimum(tail - head, SIZE_DTYPE(min(num_items, queue.max_size))).astype(
-        jnp.int32
-    )
-    items = read_items(
+    items, valid_count = read_bounded_items(
         queue.value_class,
         queue.max_size,
         queue.val_store,
-        head.astype(jnp.int32),
-        valid_count,
+        head,
+        tail - head,
         num_items,
-        may_exceed_end=True,
+        from_end=False,
     )
-    return replace(queue, head=head + valid_count.astype(SIZE_DTYPE)), items
+    return items, head + valid_count
+
+
+@partial(jax.jit, static_argnums=(1,))
+def _queue_dequeue_jit(queue, num_items: int = 1):
+    items, new_head = _queue_read(queue, num_items)
+    return replace(queue, head=new_head), items
 
 
 @partial(jax.jit, static_argnums=(1,))
 def _queue_peek_jit(queue, num_items: int = 1):
-    if num_items < 0:
-        raise ValueError("num_items must be non-negative")
-    head, tail = _clamped_bounds(queue)
-    valid_count = jnp.minimum(tail - head, SIZE_DTYPE(min(num_items, queue.max_size))).astype(
-        jnp.int32
-    )
-    return read_items(
-        queue.value_class,
-        queue.max_size,
-        queue.val_store,
-        head.astype(jnp.int32),
-        valid_count,
-        num_items,
-        may_exceed_end=True,
-    )
+    items, _ = _queue_read(queue, num_items)
+    return items
 
 
 @jax.jit
