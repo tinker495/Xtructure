@@ -295,10 +295,6 @@ def _resolve_slots(
 def _resolve_parallel_jit(
     table: HashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
-    shape = filled.shape
-    if shape[0] == 0:
-        idx, found = _empty_lookup_result(shape)
-        return idx, found, ResolvedHashSlots.default(shape)
     local_probe = get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
     slots = _resolve_slots(table, inputs, local_probe, filled)
     flat = slots.bucket.index * SIZE_DTYPE(table.bucket_size) + slots.bucket.slot_index
@@ -309,25 +305,16 @@ def _lookup_parallel_from_probe(
     table: HashTable,
     inputs: Any,
     probe: HashTableProbe,
-    filled: chex.Array | None,
+    filled: jax.Array | None,
     *,
     assume_unique: bool = False,
 ) -> tuple[HashIdx, jax.Array]:
-    """Run deduplicated parallel lookup from a precomputed :class:`HashTableProbe`.
+    """Run deduplicated parallel lookup for a non-empty batch with a boundary-validated mask.
 
     Probes the table at most once per distinct active state and gathers the
     representative ``(HashIdx, found)`` back to every active duplicate row.
     """
     batch_shape = probe.index.shape
-    if filled is not None:
-        filled = jnp.asarray(filled, dtype=jnp.bool_)
-        if filled.shape not in ((), batch_shape):
-            raise ValueError(
-                f"filled shape {filled.shape} does not match batch shape {batch_shape}"
-            )
-    if batch_shape[0] == 0:
-        return _empty_lookup_result(batch_shape)
-
     bucket_size_u32 = SIZE_DTYPE(table.bucket_size)
 
     def _process_batch(
@@ -368,7 +355,7 @@ def _lookup_parallel_from_probe(
 def _hashtable_lookup_parallel_jit(
     table: HashTable,
     inputs: Any,
-    filled: chex.Array | None,
+    filled: jax.Array | None,
     probe: HashTableProbe | None,
     assume_unique: bool,
 ) -> tuple[HashIdx, jax.Array]:
@@ -381,7 +368,7 @@ def _hashtable_lookup_parallel_jit(
 def _hashtable_lookup_parallel_with_probe_jit(
     table: HashTable,
     inputs: Any,
-    filled: chex.Array | None,
+    filled: jax.Array | None,
     probe: HashTableProbe | None,
     assume_unique: bool,
     disabled: bool,

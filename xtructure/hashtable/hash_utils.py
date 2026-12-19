@@ -6,6 +6,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
@@ -23,9 +24,26 @@ from .constants import (
 )
 from .types import HashTableProbe
 
-# Seed for the intra-batch dedup row hash. Independent of the table seed —
-# dedup grouping is per-batch and never persisted.
-_UNIQUE_HASH_SEED = jnp.uint32(0xA5A5_A5A5)
+
+def _normalize_batch_mask(
+    filled: jax.typing.ArrayLike | bool | None,
+    batch_shape: tuple[int, ...],
+) -> tuple[bool, jax.Array | None]:
+    """Validate and normalize a public batch ``filled`` mask once at the HashTable boundary.
+
+    Returns ``(disabled, mask)`` where:
+    - ``disabled=True, mask=None`` for a static Python/NumPy ``False``;
+    - ``disabled=False, mask=None`` for ``None`` or a static ``True`` (all rows active);
+    - ``disabled=False, mask=arr`` for a validated scalar ``()`` or 1D ``batch_shape`` bool array.
+    """
+    if filled is None:
+        return False, None
+    if isinstance(filled, (bool, np.bool_)):
+        return (not bool(filled)), None
+    mask = jnp.asarray(filled, dtype=jnp.bool_)
+    if mask.shape not in ((), batch_shape):
+        raise ValueError(f"filled shape {mask.shape} does not match batch shape {batch_shape}")
+    return False, mask
 
 
 def _mix_fingerprint(primary: jax.Array, secondary: jax.Array, length: jax.Array) -> jax.Array:
@@ -124,7 +142,13 @@ def _unique_groups_exact(uint32eds: jax.Array, filled: jax.Array) -> jax.Array:
         fill_value=fill_row,
         return_inverse=True,
     )
-    return inverse
+    # jnp.unique returns int64 under JAX x64 mode; keep group IDs int32 to match fast-path cond.
+    return inverse.astype(jnp.int32)
+
+
+# Seed for the intra-batch dedup row hash. Independent of the table seed —
+# dedup grouping is per-batch and never persisted.
+_UNIQUE_HASH_SEED = jnp.uint32(0xA5A5_A5A5)
 
 
 def _compute_unique_mask_from_uint32eds(
@@ -133,7 +157,9 @@ def _compute_unique_mask_from_uint32eds(
     unique_key: jax.typing.ArrayLike | None,
     row_hash: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    filled = jnp.asarray(filled, dtype=jnp.bool_)
+    """Elect one representative per distinct active row for a non-empty 1D batch."""
+    if filled.dtype != jnp.bool_:
+        filled = jnp.asarray(filled, dtype=jnp.bool_)
     batch_len = filled.shape[0]
 
     if uint32eds.ndim == 1:
@@ -143,7 +169,7 @@ def _compute_unique_mask_from_uint32eds(
     # Padding can retain its own word values because representative election
     # ignores every unfilled row, including rows with the same key as a live row.
     word_count = uint32eds.shape[1]
-    if 1 <= word_count <= 2 and batch_len:
+    if 1 <= word_count <= 2:
         keys = tuple(uint32eds[:, i] for i in range(word_count))
         indices = jnp.arange(batch_len, dtype=jnp.int32)
         *sorted_keys, perm = jax.lax.sort((*keys, indices), num_keys=word_count)

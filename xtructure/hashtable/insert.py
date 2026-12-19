@@ -264,13 +264,17 @@ def _commit_resolved_slots(
     return updated_table, inserted, unique_filled & (found | inserted), placed
 
 
+def _empty_insert_result(
+    table: HashTable, batch_shape: tuple[int, ...]
+) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
+    empty = jnp.zeros(batch_shape, dtype=jnp.bool_)
+    return table, empty, empty, HashIdx(index=jnp.zeros(batch_shape, dtype=SIZE_DTYPE))
+
+
 @jax.jit
 def _parallel_insert_resolved_jit(
     table: HashTable, inputs: Any, slots: ResolvedHashSlots, filled: jax.Array
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
-    batch_shape = filled.shape
-    if batch_shape[0] == 0:
-        return table, filled, filled, HashIdx(index=jnp.zeros(batch_shape, dtype=SIZE_DTYPE))
     idx = BucketIdx(
         index=jnp.where(filled, slots.bucket.index, slots.initial_bucket),
         slot_index=jnp.where(filled, slots.bucket.slot_index, SLOT_IDX_DTYPE(0)),
@@ -288,23 +292,11 @@ def _hashtable_parallel_insert_jit(
     table: HashTable,
     inputs: Any,
     batch_shape: tuple[int, ...],
-    filled: chex.Array | bool | None,
+    filled: jax.Array | None,
     unique_key: chex.Array | None,
     probe: HashTableProbe | None,
     assume_unique: bool,
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
-    filled = (
-        jnp.ones(batch_shape, dtype=jnp.bool_)
-        if filled is None
-        else jnp.asarray(filled, dtype=jnp.bool_)
-    )
-    if filled.shape not in ((), batch_shape):
-        raise ValueError(f"filled shape {filled.shape} does not match batch shape {batch_shape}")
-    if unique_key is not None and unique_key.shape != batch_shape:
-        raise ValueError(
-            f"unique_key shape {unique_key.shape} does not match batch shape {batch_shape}"
-        )
-
     def _process_insert(filled_mask: jax.Array):
         local_probe = (
             probe
@@ -355,16 +347,12 @@ def _hashtable_parallel_insert_jit(
         indices += placed.slot_index[representative_indices]
         return updated_table, inserted, present, HashIdx(index=indices)
 
-    def _empty_insert():
-        empty = jnp.zeros(batch_shape, dtype=jnp.bool_)
-        return table, empty, empty, HashIdx(index=jnp.zeros(batch_shape, dtype=SIZE_DTYPE))
-
-    if batch_shape[0] == 0:
-        return _empty_insert()
+    if filled is None:
+        return _process_insert(jnp.ones(batch_shape, dtype=jnp.bool_))
     if filled.ndim == 0:
         return jax.lax.cond(
             filled,
             lambda: _process_insert(jnp.ones(batch_shape, dtype=jnp.bool_)),
-            _empty_insert,
+            lambda: _empty_insert_result(table, batch_shape),
         )
     return _process_insert(filled)
