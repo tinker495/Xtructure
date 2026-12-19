@@ -24,6 +24,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from xtructure.core.base import XtructurableBase
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
@@ -100,6 +101,9 @@ def canonical_float_bits(value: jax.Array) -> jax.Array:
     """Clear only IEEE negative zero, even on devices that flush subnormals."""
     width = value.dtype.itemsize * 8
     bits = jax.lax.bitcast_convert_type(value, jnp.dtype(f"uint{width}"))
+    # Unsigned-zero float8 formats reserve 0x80 for a nonzero value or NaN.
+    if width == 8 and np.asarray(-0.0, dtype=value.dtype).view(np.uint8) != 0x80:
+        return bits
     negative_zero = jnp.asarray(1 << (width - 1), dtype=bits.dtype)
     return jnp.where(bits == negative_zero, 0, bits)
 
@@ -130,6 +134,8 @@ def _uint_lane_policy(dtype):
             return (lambda v: jnp.asarray(v).astype(jnp.uint64)), "u64_split"
 
     if kind is DTypeKind.FLOAT:
+        if jnp.finfo(dtype).bits == 8:
+            return canonical_float_bits, "byte_pack"
         if dtype == jnp.float32:
             return canonical_float_bits, "passthrough"
         if dtype == jnp.float64:
@@ -138,6 +144,13 @@ def _uint_lane_policy(dtype):
             return canonical_float_bits, "u16_pack"
 
     raise TypeError(f"Unsupported DType Kind for value uint32 encoding: {dtype!r}.")
+
+
+def validate_hash_dtype(dtype: jnp.dtype) -> None:
+    """Reject unsupported or lossy key specifications before allocating storage."""
+    if jax.dtypes.canonicalize_dtype(dtype) != dtype:
+        raise TypeError(f"HashTable key dtype {dtype} requires JAX x64 mode.")
+    _uint_lane_policy(dtype)
 
 
 def _scalar_pack(staged: jnp.ndarray, mode: str) -> jnp.ndarray:

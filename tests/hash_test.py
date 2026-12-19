@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tests.testdata import HashValueAB, OddBytesValue47
@@ -723,6 +724,7 @@ def test_float_hash_encoding_preserves_subnormal_bits(dtype, uint):
         assert jnp.array_equal(keys.uint32ed, expected)
         assert jnp.array_equal(jax.vmap(lambda item: item.uint32ed)(keys), expected)
         assert xnp.unique_mask(keys, exact=True).tolist() == [True, False, True, True]
+        assert xnp.unique_mask(keys, key_fn=lambda row: row.x).tolist() == [True, False, True, True]
         table = HashTable.build(FloatKey, 7, capacity=16)
         _, _, probe = table.lookup_parallel_with_probe(keys)
         assert jnp.array_equal(probe.uint32ed, expected)
@@ -742,3 +744,52 @@ def test_hashtable_nan_deduplication_uses_payload_bits_within_one_batch():
     assert not bool(jnp.any(table.lookup_parallel(keys)[1]))
     table, inserted_again, _ = table.insert(keys[0])
     assert bool(inserted_again) and int(table.size) == 3
+
+
+def test_hashtable_checks_array_dtype_before_jit_narrows_keys():
+    # Author: tinker495. JAX can truncate host int64 values when x64 is off,
+    # causing a different key to be inserted. Validate even when a mask is false.
+    with jax.enable_x64(False):
+        table = HashTable.build(jax.ShapeDtypeStruct((), jnp.int32), 1, 16)
+        wide = np.array([2**32 + 1], dtype=np.int64)
+        with pytest.raises(TypeError, match="dtype"):
+            table.insert(wide[0])
+        for filled in (True, False):
+            with pytest.raises(TypeError, match="dtype"):
+                table.lookup_parallel(wide, filled=filled)
+        with pytest.raises(TypeError, match="dtype"):
+            HashTable.build(jax.ShapeDtypeStruct((), jnp.float64), 1, 16)
+        with pytest.raises(TypeError, match="DType Kind"):
+            HashTable.build(jax.ShapeDtypeStruct((), jnp.complex64), 1, 16)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "canonical"),
+    [(jnp.float8_e5m2, 0), (jnp.float8_e4m3fn, 0), (jnp.float8_e4m3fnuz, 128)],
+)
+def test_float8_byte_encoding_respects_unsigned_zero_formats(dtype, canonical):
+    # Author: tinker495. FNUZ uses 0x80 for NaN. Only a signed-zero format
+    # can clear that bit pattern, and adjacent subnormals must stay intact.
+    class Float8Key(Xtructurable):
+        x: FieldDescriptor.scalar(dtype=dtype)
+
+    keys = Float8Key(x=jnp.array([1, 128, 129], dtype=jnp.uint8).view(dtype))
+    assert keys.bytes.tolist() == [1, canonical, 129]
+
+
+def test_mixed_keys_keep_batch_axis_across_zero_leaf_components():
+    # Author: tinker495. A metadata-only component contributes no batch axis
+    # or key bytes. A full batch still needs one independent slot per data row.
+    class Metadata(Xtructurable):
+        pass
+
+    spec = (Metadata, jax.ShapeDtypeStruct((), jnp.uint32))
+    table = HashTable.build(spec, seed=7, capacity=1024)
+    batch = (Metadata(), jnp.arange(1024, dtype=jnp.uint32))
+    table, inserted, present, idx = table.parallel_insert(batch)
+    assert bool(jnp.all(inserted & present))
+    assert int(table.size) == 1024 and table.shape == (2056,)
+    assert jnp.array_equal(table[idx][1], batch[1])
+    assert bool(jnp.all(table.lookup_parallel(batch)[1]))
+    _, found = table.lookup((Metadata(), jnp.uint32(0)))
+    assert bool(found)

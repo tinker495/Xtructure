@@ -10,10 +10,9 @@ import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.pytree_ops import is_payload_leaf, tree_index
+from ..core.pytree_ops import tree_index
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
-    _check_probe_matches_inputs,
     _unique_groups_exact,
     _unique_mask_from_group_ids,
     get_new_idx_byterized,
@@ -26,10 +25,8 @@ if TYPE_CHECKING:
 
 
 def _slot_matches(storage: Any, slot: jax.Array, key: Any) -> jax.Array:
-    """Compare the full key after a fingerprint hit, retaining Xtructurable equality."""
-    matches = jax.tree.map(
-        lambda a, b: jnp.all(a == b), tree_index(storage, slot), key, is_leaf=is_payload_leaf
-    )
+    """Compare data-bearing leaves only after a fingerprint hit."""
+    matches = jax.tree.map(lambda buf, query: jnp.all(buf[slot] == query), storage, key)
     return jax.tree.reduce(jnp.logical_and, matches)
 
 
@@ -127,11 +124,6 @@ def _hashtable_lookup_internal(
 def _hashtable_lookup_bucket_jit(
     table: HashTable, input: Any
 ) -> tuple[BucketIdx, jax.Array, jax.Array]:
-    batch_shape = table.key_spec.batch_shape_for(input, op_name="HashTable.lookup")
-    if batch_shape:
-        raise ValueError(
-            f"HashTable.lookup expects a single item matching key_spec, got batch shape {batch_shape}."
-        )
     index, step, _uint32ed, fingerprint = get_new_idx_byterized(input, table._capacity, table.seed)
     idx = BucketIdx(index=index, slot_index=SLOT_IDX_DTYPE(0))
     idx, found = _hashtable_lookup_internal(table, input, idx, step, fingerprint, False)
@@ -277,19 +269,7 @@ def _empty_lookup_result(
     )
 
 
-def _validate_batch_and_probe(
-    table: HashTable, inputs: Any, probe: HashTableProbe | None
-) -> tuple[int, ...]:
-    batch_shape = table.key_spec.batch_shape_for(inputs, op_name="HashTable.lookup_parallel")
-    if len(batch_shape) != 1:
-        raise ValueError(f"lookup_parallel expects a 1D batch, got shape {batch_shape}")
-    if probe is not None:
-        _check_probe_matches_inputs(probe, batch_shape)
-    return batch_shape
-
-
 def _resolve_probe(table: HashTable, inputs: Any, probe: HashTableProbe | None) -> HashTableProbe:
-    _validate_batch_and_probe(table, inputs, probe)
     if probe is not None:
         return probe
     return get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
@@ -315,9 +295,7 @@ def _resolve_slots(
 def _resolve_parallel_jit(
     table: HashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
-    shape = _validate_batch_and_probe(table, inputs, None)
-    if filled.shape != shape or filled.dtype != jnp.bool_:
-        raise ValueError("filled must be a boolean vector aligned with inputs")
+    shape = filled.shape
     if shape[0] == 0:
         idx, found = _empty_lookup_result(shape)
         return idx, found, ResolvedHashSlots.default(shape)
@@ -399,22 +377,6 @@ def _hashtable_lookup_parallel_jit(
     )
 
 
-def _lookup_parallel_dispatch(
-    table: HashTable,
-    inputs: Any,
-    filled: chex.Array | bool | None,
-    probe: HashTableProbe | None,
-    *,
-    assume_unique: bool,
-) -> tuple[HashIdx, jax.Array]:
-    """Route Python booleans to a JIT with no scalar mask operand."""
-    if filled is False:
-        return _empty_lookup_result(_validate_batch_and_probe(table, inputs, probe))
-    return _hashtable_lookup_parallel_jit(
-        table, inputs, None if filled is True else filled, probe, assume_unique
-    )
-
-
 @partial(jax.jit, static_argnames=("assume_unique", "disabled"))
 def _hashtable_lookup_parallel_with_probe_jit(
     table: HashTable,
@@ -432,25 +394,6 @@ def _hashtable_lookup_parallel_with_probe_jit(
             table, inputs, local_probe, filled, assume_unique=assume_unique
         )
     return idx, found, local_probe
-
-
-def _lookup_parallel_with_probe_dispatch(
-    table: HashTable,
-    inputs: Any,
-    filled: chex.Array | bool | None,
-    probe: HashTableProbe | None,
-    *,
-    assume_unique: bool,
-) -> tuple[HashIdx, jax.Array, HashTableProbe]:
-    """A disabled lookup still returns the probe for the supplied keys."""
-    return _hashtable_lookup_parallel_with_probe_jit(
-        table,
-        inputs,
-        None if isinstance(filled, bool) else filled,
-        probe,
-        assume_unique,
-        filled is False,
-    )
 
 
 @jax.jit

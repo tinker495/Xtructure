@@ -4,7 +4,9 @@
 accepts an `Xtructurable` class, a `jax.ShapeDtypeStruct` for one array key,
 or a non-empty PyTree combining both. A specification describes **one key**.
 For parallel operations add one leading batch axis of the same length to every leaf.
-Match the structure, dtypes and per-item shapes on every call.
+Match the structure, dtypes and per-item shapes on every call. A key needs
+at least one array leaf. Enable JAX x64 mode before building a table for
+64-bit keys.
 
 ## Keys and slots
 
@@ -21,25 +23,26 @@ class Level(Xtructurable):
     value: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint8)]
 
 
+n = 1024
 point = jax.ShapeDtypeStruct((2,), jnp.int32)
-by_level = HashTable.build(Level, seed=7, capacity=16)
-by_point = HashTable.build(point, seed=7, capacity=16)
-table = HashTable.build({"level": Level, "point": point}, seed=7, capacity=16)
+by_level = HashTable.build(Level, seed=7, capacity=n)
+by_point = HashTable.build(point, seed=7, capacity=n)
+table = HashTable.build({"level": Level, "point": point}, seed=7, capacity=n)
 
 states = {
-    "level": Level(value=jnp.array([1, 1, 2], dtype=jnp.uint8)),
-    "point": jnp.array([[3, 4], [3, 4], [5, 6]], dtype=jnp.int32),
+    "level": Level(value=jnp.zeros(n, dtype=jnp.uint8)),
+    "point": jnp.arange(2 * n, dtype=jnp.int32).reshape(n, 2),
 }
 _, found, probe = table.lookup_parallel_with_probe(states)
 table, inserted, present, idx = table.parallel_insert(states, probe=probe)
-print(table.shape, int(table.size))  # (40,) 2
-print(inserted.tolist())  # [True, False, True]
-print(table[idx]["point"].tolist())  # [[3, 4], [3, 4], [5, 6]]
+print(table.shape, int(table.size))  # (2056,) 1024
+print(int(inserted.sum()))  # 1024
+print(table[idx]["point"].shape)  # (1024, 2)
 
 key = jax.tree.map(lambda leaf: leaf[0], states)
 slot, found = table.lookup(key)
 if found:
-    print(table[slot]["point"].tolist())  # [3, 4]
+    print(table[slot]["point"].tolist())  # [0, 1]
 table, inserted_again, _ = table.insert(key)
 print(bool(inserted_again))  # False
 ```
@@ -82,10 +85,10 @@ table snapshot. When slicing or permuting states, apply the same operation
 to all slot leaves with `jax.tree.map`. Resolve again after modifying the table.
 
 ```python
-active = jnp.array([True, False, True])
+active = jnp.ones(n, dtype=jnp.bool_)
 _, found, slots = table.resolve_parallel(states, active)
 updated, inserted, present, idx = table.parallel_insert_resolved(states, slots, active)
-print(present.tolist())  # [True, False, True]
+print(int(present.sum()))  # 1024
 ```
 
 ## Floating-point keys

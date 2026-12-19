@@ -291,7 +291,7 @@ Operations in this section have no direct `numpy` or `jax.numpy` counterpart. Th
 *   **Parameters**:
     *   `key`: Optional length-`N` cost vector. The lowest cost wins. Ties and groups without a cost use the first active occurrence.
     *   `filled`: Optional length-`N` boolean vector. Inactive rows cannot win or split a group.
-    *   `key_fn`: Optional per-row projection applied via `jax.vmap`. By default, all leaves contribute to the key. For non-`uint32` projections with `exact=False`, `jnp.unique` supplies the group IDs. All paths use the same priority and masking rules.
+    *   `key_fn`: Optional per-row projection applied via `jax.vmap`. By default, all leaves contribute to the key. For non-`uint32` projections with `exact=False`, `jnp.unique` supplies the group IDs. Floating-point projections are grouped by their canonical unsigned bits to preserve subnormals. All paths use the same priority and masking rules.
     *   `batch_len`: Optional explicit `N`. It must agree with every leaf.
     *   `exact`: A static flag. Packed rows up to four `uint32` lanes (two with JAX x64 enabled) are sorted directly. Wider rows use a 128-bit hash by default. With `exact=True`, a 64-bit prefilter reduces sort workspace, then adjacent rows in each run are checked against every packed lane. Unequal keys split into distinct groups even if the hashes collide.
     *   `return_index`: Include representative indices padded with `N`. Omit this when only the mask or inverse is needed to avoid index compaction.

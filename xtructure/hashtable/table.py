@@ -13,18 +13,22 @@ import numpy as np
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.pytree_ops import ItemSpec, parse_item_spec
+from ..core.hash import validate_hash_dtype
+from ..core.layout import get_type_layout
+from ..core.pytree_ops import ArraySpec, ItemSpec, parse_item_spec
+from .hash_utils import _check_probe_matches_inputs
 from .insert import (
     _hashtable_insert_jit,
     _hashtable_parallel_insert_jit,
     _parallel_insert_resolved_jit,
 )
 from .lookup import (
+    _empty_lookup_result,
     _hashtable_getitem_jit,
     _hashtable_lookup_bucket_jit,
     _hashtable_lookup_jit,
-    _lookup_parallel_dispatch,
-    _lookup_parallel_with_probe_dispatch,
+    _hashtable_lookup_parallel_jit,
+    _hashtable_lookup_parallel_with_probe_jit,
     _read_slot_block,
     _resolve_parallel_jit,
 )
@@ -42,6 +46,17 @@ def _hashtable_build_jit(
 ) -> "HashTable":
     if not (1 <= bucket_size <= 255):
         raise ValueError(f"bucket_size must be in [1, 255], got {bucket_size}")
+    dtypes = []
+    for spec in key_spec.leaves:
+        if isinstance(spec, ArraySpec):
+            dtypes.append(spec.dtype)
+        else:
+            dtypes.extend(jnp.dtype(leaf.declared_dtype) for leaf in get_type_layout(spec).leaves)
+    if not dtypes:
+        raise ValueError("HashTable.build requires at least one array leaf.")
+    for dtype in dtypes:
+        validate_hash_dtype(dtype)
+
     _target_cap = int(hash_size_multiplier * capacity / bucket_size)
     if _target_cap <= 1:
         _capacity = 1
@@ -94,7 +109,7 @@ class HashTable:
     @property
     def shape(self) -> tuple[int, ...]:
         """Flat slot geometry, including the padding bucket, independent of key shape."""
-        return ((self._capacity + 1) * self.bucket_size,)
+        return self.fingerprints.shape[-1:]
 
     @staticmethod
     def build(
@@ -111,10 +126,23 @@ class HashTable:
             key_spec, seed, capacity, bucket_size, hash_size_multiplier, max_probes
         )
 
+    def _check_keys(
+        self, keys: Any, *, batched: bool, probe: HashTableProbe | None = None
+    ) -> tuple[int, ...]:
+        shape = self.key_spec.batch_shape_for(keys, op_name="HashTable")
+        if len(shape) != int(batched):
+            expected = "a 1D batch" if batched else "a single item"
+            raise ValueError(f"HashTable expects {expected}, got batch shape {shape}")
+        if probe is not None:
+            _check_probe_matches_inputs(probe, shape)
+        return shape
+
     def lookup_bucket(self, input: Any) -> tuple[BucketIdx, jax.Array, jax.Array]:
+        self._check_keys(input, batched=False)
         return _hashtable_lookup_bucket_jit(self, input)
 
     def lookup(self, input: Any) -> tuple[HashIdx, jax.Array]:
+        self._check_keys(input, batched=False)
         return _hashtable_lookup_jit(self, input)
 
     def lookup_parallel(
@@ -135,12 +163,11 @@ class HashTable:
         Set ``assume_unique=True`` only when active entries in ``inputs`` are
         already unique to skip redundant intra-batch deduplication.
         """
-        return _lookup_parallel_dispatch(
-            self,
-            inputs,
-            filled,
-            probe,
-            assume_unique=assume_unique,
+        shape = self._check_keys(inputs, batched=True, probe=probe)
+        if filled is False:
+            return _empty_lookup_result(shape)
+        return _hashtable_lookup_parallel_jit(
+            self, inputs, None if filled is True else filled, probe, assume_unique
         )
 
     def lookup_parallel_with_probe(
@@ -158,13 +185,20 @@ class HashTable:
         pass it back to :meth:`parallel_insert` (``probe=...``) to skip the second,
         redundant hash pass. Table behaviour is identical to :meth:`lookup_parallel`.
         """
-        return _lookup_parallel_with_probe_dispatch(
+        self._check_keys(inputs, batched=True, probe=probe)
+        return _hashtable_lookup_parallel_with_probe_jit(
             self,
             inputs,
-            filled,
+            None if isinstance(filled, bool) else filled,
             probe,
-            assume_unique=assume_unique,
+            assume_unique,
+            disabled=filled is False,
         )
+
+    def _check_resolved_batch(self, inputs: Any, filled: jax.Array) -> None:
+        shape = self._check_keys(inputs, batched=True)
+        if filled.shape != shape or filled.dtype != jnp.bool_:
+            raise ValueError("filled must be a boolean vector aligned with inputs")
 
     def resolve_parallel(
         self, inputs: Any, filled: jax.Array
@@ -174,6 +208,7 @@ class HashTable:
         Both inputs and their boolean mask have one batch axis. The first two
         results match lookup_parallel(..., assume_unique=True).
         """
+        self._check_resolved_batch(inputs, filled)
         return _resolve_parallel_jit(self, inputs, filled)
 
     def parallel_insert_resolved(
@@ -186,9 +221,13 @@ class HashTable:
         Every selected row must have been active when resolved. The result
         follows parallel_insert(..., assume_unique=True), including masked lanes.
         """
+        self._check_resolved_batch(inputs, filled)
+        if any(leaf.shape != filled.shape for leaf in jax.tree.leaves(slots)):
+            raise ValueError("resolved slots must be row-aligned with inputs")
         return _parallel_insert_resolved_jit(self, inputs, slots, filled)
 
     def insert(self, input: Any) -> tuple["HashTable", jax.Array, HashIdx]:
+        self._check_keys(input, batched=False)
         return _hashtable_insert_jit(self, input)
 
     def parallel_insert(
@@ -210,9 +249,11 @@ class HashTable:
         Set ``assume_unique=True`` only when every row selected by ``filled`` is
         already unique. This skips the otherwise redundant intra-batch deduplication.
         """
+        shape = self._check_keys(inputs, batched=True, probe=probe)
         return _hashtable_parallel_insert_jit(
             self,
             inputs,
+            shape,
             filled,
             unique_key,
             probe,

@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from xtructure.core.layout import get_type_layout
 from xtructure.core.protocol import Xtructurable
 from xtructure.core.structuredtype import StructuredType
 
@@ -210,13 +211,15 @@ class ItemSpec:
         return jax.tree_util.tree_unflatten(self.treedef, allocated)
 
     def batch_shape_for(self, data: Any, *, op_name: str) -> tuple[int, ...]:
-        """Validate item leaves and infer their shared leading axes at trace time."""
+        """Validate leaf dtypes and shapes before JIT can narrow host arrays."""
         leaves, treedef = jax.tree.flatten(data, is_leaf=is_payload_leaf)
         if treedef != self.treedef:
             raise TypeError(f"{op_name} expected structure {self.treedef}, got {treedef}.")
         batch_shape = None
         for leaf, spec in zip(leaves, self.leaves, strict=True):
             if isinstance(spec, ArraySpec):
+                if type(leaf) in (bool, int, float):
+                    leaf = jnp.asarray(leaf)
                 if not isinstance(leaf, (jax.Array, np.ndarray, np.generic)):
                     raise TypeError(f"{op_name} expected an array, got {type(leaf).__name__}.")
                 if leaf.dtype != spec.dtype:
@@ -232,6 +235,8 @@ class ItemSpec:
                     raise TypeError(
                         f"{op_name} expected {spec.__name__}, got {type(leaf).__name__}."
                     )
+                if not get_type_layout(spec).leaves:
+                    continue
                 leading = leaf.shape
             if batch_shape is not None and leading != batch_shape:
                 raise ValueError(f"{op_name} mismatched batch shapes {batch_shape} and {leading}.")

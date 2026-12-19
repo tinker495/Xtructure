@@ -4,6 +4,8 @@
 
 This suite of benchmarks is designed to measure and compare the performance of `xtructure`'s JAX-based data structures against their equivalent counterparts in standard Python. The primary focus is on how performance scales with increasing batch sizes, highlighting the advantages of GPU-based parallel processing for large-scale data manipulation.
 
+[GPU workload validation](../CODING_STANDARDS.md#gpu-workload-validation) starts at 1,024 input items per batch. Use 1,024, 4,096, and 16,384 for the standard sweep, reporting the active count separately when masking is involved.
+
 The following data structures are benchmarked:
 - `xtructure.HashTable` vs. Python `dict`
 - `xtructure.BGPQ` (Heap) vs. Python `heapq`

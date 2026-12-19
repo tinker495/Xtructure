@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from ...array_ops import _compact_array_with_dst, _compact_positions
-from ...hash import batched_leaf_to_uint32_rows
+from ...hash import batched_leaf_to_uint32_rows, canonical_float_bits
 from ...protocol import Xtructurable
 
 
@@ -176,8 +176,9 @@ def unique_mask(
     if key_fn is not None:
         val = jax.vmap(key_fn)(val)
         if not exact and val.dtype != jnp.uint32 and val.size:
-            # Preserve jnp.unique's value equality for custom projections. Elect
-            # representatives from group IDs so priority and inverse use one order.
+            # Group projected floats as unsigned bits before comparisons can flush subnormals.
+            if jnp.issubdtype(val.dtype, jnp.floating):
+                val = canonical_float_bits(val)
             _, group_ids = jnp.unique(val, axis=0, size=n, return_inverse=True)
             val = group_ids.astype(jnp.uint32)
 
