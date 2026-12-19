@@ -7,23 +7,36 @@ from typing import List, Literal, Optional
 
 import tyro
 
-from xtructure_benchmarks.common import human_format
+from xtructure_benchmarks.common import (
+    GPU_WORKLOAD_MIN_BATCH_SIZE,
+    human_format,
+    list_container_result_files,
+    parse_batch_sizes,
+    resolve_batch_sizes,
+    select_gpu_report_indices,
+    select_smoke_indices,
+)
 
 
-def display_summary_table():
-    """
-    Finds all result files and prints largest-batch performance.
-    """
-    results_dir = Path(__file__).parent / "results"
+def display_summary_table(results_dir: Optional[Path] = None):
+    """Print largest GPU-eligible batch performance across container result files."""
+    target_dir = results_dir if results_dir is not None else Path(__file__).parent / "results"
     rows = []
-    for results_file in sorted(results_dir.glob("*_results.json")):
+    smoke_only: List[tuple[str, List[int]]] = []
+    for results_file in list_container_result_files(target_dir):
         with open(results_file, "r") as f:
             data = json.load(f)
 
         data_structure = results_file.stem.split("_")[0].capitalize()
+        gpu_indices = select_gpu_report_indices(data)
+        if not gpu_indices:
+            smoke_indices = select_smoke_indices(data)
+            smoke_sizes = [int(data["batch_sizes"][idx]) for idx in smoke_indices]
+            smoke_only.append((data_structure, smoke_sizes))
+            continue
 
-        # Get the index for the largest batch size's results
-        largest_batch_idx = -1
+        largest_batch_idx = gpu_indices[-1]
+        largest_batch_size = int(data["batch_sizes"][largest_batch_idx])
 
         xtructure_data = data["xtructure"]
         python_data = data["python"]
@@ -51,6 +64,7 @@ def display_summary_table():
             rows.append(
                 (
                     data_structure if i == 0 else "",
+                    f"{largest_batch_size:,}" if i == 0 else "",
                     op_name,
                     human_format(xtructure_perf),
                     human_format(python_perf),
@@ -58,25 +72,41 @@ def display_summary_table():
                 )
             )
 
-    headers = (
-        "Data Structure",
-        "Operation",
-        "xtructure Ops/Sec",
-        "Python Ops/Sec",
-        "Ratio (xtructure/Python)",
-    )
-    widths = [len(header) for header in headers]
-    for row in rows:
-        widths = [max(width, len(value)) for width, value in zip(widths, row)]
+    if rows:
+        headers = (
+            "Data Structure",
+            "Batch Size",
+            "Operation",
+            "xtructure Ops/Sec",
+            "Python Ops/Sec",
+            "Ratio (xtructure/Python)",
+        )
+        widths = [len(header) for header in headers]
+        for row in rows:
+            widths = [max(width, len(value)) for width, value in zip(widths, row)]
 
-    def format_row(row):
-        return "  ".join(value.rjust(width) for value, width in zip(row, widths))
+        def format_row(row):
+            return "  ".join(value.rjust(width) for value, width in zip(row, widths))
 
-    print("Benchmark Summary (Largest Batch Size)")
-    print(format_row(headers))
-    print(format_row(tuple("-" * width for width in widths)))
-    for row in rows:
-        print(format_row(row))
+        print(f"Benchmark Summary (Largest GPU Batch Size >= {GPU_WORKLOAD_MIN_BATCH_SIZE:,})")
+        print(format_row(headers))
+        print(format_row(tuple("-" * width for width in widths)))
+        for row in rows:
+            print(format_row(row))
+    else:
+        print(
+            "Benchmark Summary: no GPU-eligible results "
+            f"(batch size >= {GPU_WORKLOAD_MIN_BATCH_SIZE:,}) found."
+        )
+
+    if smoke_only:
+        summary = ", ".join(
+            f"{name} ({', '.join(str(s) for s in sizes)})" for name, sizes in smoke_only
+        )
+        print(
+            f"CLI smoke-only results (< {GPU_WORKLOAD_MIN_BATCH_SIZE:,}; "
+            f"excluded from GPU summary): {summary}"
+        )
 
 
 def run_script(script_path: Path, extra_args: Optional[List[str]] = None):
@@ -141,6 +171,9 @@ def main(
     # Ensure results directory exists
     results_dir = benchmarks_dir / "results"
     results_dir.mkdir(exist_ok=True)
+
+    # Validate batch_sizes once at the suite boundary so empty/non-positive inputs fail fast.
+    resolve_batch_sizes(parse_batch_sizes(batch_sizes))
 
     # 1. Find and run all benchmark scripts
     benchmark_scripts = sorted(benchmarks_dir.glob("benchmark_*.py"))

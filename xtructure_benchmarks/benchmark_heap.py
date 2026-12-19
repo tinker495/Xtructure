@@ -1,6 +1,6 @@
 import heapq
 import json
-from typing import Any, Dict, List, Literal, Optional
+from typing import List, Literal, Optional
 
 import jax
 import jax.numpy as jnp
@@ -10,10 +10,11 @@ from xtructure import BGPQ, Xtructurable
 from xtructure_benchmarks.common import (
     RESULTS_DIR,
     BenchmarkValue,
+    build_results_envelope,
     check_system_load,
-    get_system_info,
     parse_batch_sizes,
     print_results_table,
+    resolve_batch_sizes,
     run_jax_trials,
     run_python_trials,
     throughput_stats,
@@ -130,19 +131,13 @@ def run_benchmarks(
     python_heap_insert_mode: str = "auto",
 ):
     """Runs the full suite of Heap benchmarks and saves the results."""
-    # Using smaller batch sizes to ensure completion within a reasonable time
-    if batch_sizes is None:
-        batch_sizes = [2**10, 2**12, 2**14]
+    plan = resolve_batch_sizes(batch_sizes)
+    resolved_batch_sizes = list(plan.batch_sizes)
 
     check_system_load()
 
-    results: Dict[str, Any] = {
-        "batch_sizes": batch_sizes,
-        "xtructure": {},
-        "python": {},
-        "environment": get_system_info(),
-    }
-    max_size = int(max(batch_sizes) * 1.5)
+    results = build_results_envelope(plan)
+    max_size = int(max(resolved_batch_sizes) * 1.5)
 
     print("Running Heap (BGPQ) Benchmarks...")
     try:
@@ -150,7 +145,7 @@ def run_benchmarks(
         print("JAX devices:", ", ".join([d.platform + ":" + d.device_kind for d in jax.devices()]))
     except Exception:
         pass
-    for batch_size in batch_sizes:
+    for batch_size in resolved_batch_sizes:
         print(f"  Batch Size: {batch_size}")
         key = jax.random.PRNGKey(batch_size)
         values_device = BenchmarkValue.random(shape=(batch_size,), key=key)

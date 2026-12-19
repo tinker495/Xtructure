@@ -3,9 +3,10 @@ import json
 import os
 import platform
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +15,37 @@ import numpy as np
 from xtructure import FieldDescriptor, Xtructurable
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+GPU_WORKLOAD_MIN_BATCH_SIZE = 1024
+DEFAULT_GPU_BATCH_SIZES: tuple[int, ...] = (1024, 4096, 16384)
+CONTAINER_RESULT_FILENAMES: tuple[str, ...] = (
+    "hashtable_results.json",
+    "heap_results.json",
+    "queue_results.json",
+    "stack_results.json",
+)
+
+WorkloadScope = Literal["gpu_workload", "smoke"]
+SweepScope = Literal["gpu_workload", "mixed", "smoke"]
+
+
+@dataclass(frozen=True)
+class BatchSweepPlan:
+    """Validated benchmark batch sizes split into GPU workload and smoke scopes."""
+
+    batch_sizes: tuple[int, ...]
+    gpu_batch_sizes: tuple[int, ...]
+    smoke_batch_sizes: tuple[int, ...]
+    scope: SweepScope
+    largest_gpu_batch_size: Optional[int]
+
+    def validation_metadata(self) -> Dict[str, Any]:
+        return {
+            "gpu_min_batch_size": GPU_WORKLOAD_MIN_BATCH_SIZE,
+            "scope": self.scope,
+            "gpu_batch_sizes": list(self.gpu_batch_sizes),
+            "smoke_batch_sizes": list(self.smoke_batch_sizes),
+            "largest_gpu_batch_size": self.largest_gpu_batch_size,
+        }
 
 
 def parse_batch_sizes(value: str) -> Optional[List[int]]:
@@ -21,6 +53,82 @@ def parse_batch_sizes(value: str) -> Optional[List[int]]:
     if not value:
         return None
     return [int(item.strip()) for item in value.split(",") if item.strip()]
+
+
+def classify_batch_scope(batch_size: int) -> WorkloadScope:
+    """Classify a single batch size against the GPU workload validation floor."""
+    return "gpu_workload" if batch_size >= GPU_WORKLOAD_MIN_BATCH_SIZE else "smoke"
+
+
+def resolve_batch_sizes(batch_sizes: Optional[Sequence[int]]) -> BatchSweepPlan:
+    """Resolve and validate benchmark batch sizes consistently across all entry points."""
+    raw = list(DEFAULT_GPU_BATCH_SIZES) if batch_sizes is None else [int(b) for b in batch_sizes]
+    if not raw:
+        raise ValueError("batch_sizes must contain at least one positive integer.")
+    if any(b <= 0 for b in raw):
+        raise ValueError(f"All batch_sizes must be positive integers, got {raw}.")
+
+    deduped = tuple(dict.fromkeys(raw))
+    gpu = tuple(b for b in deduped if b >= GPU_WORKLOAD_MIN_BATCH_SIZE)
+    smoke = tuple(b for b in deduped if b < GPU_WORKLOAD_MIN_BATCH_SIZE)
+    if gpu and smoke:
+        scope: SweepScope = "mixed"
+    elif gpu:
+        scope = "gpu_workload"
+    else:
+        scope = "smoke"
+    return BatchSweepPlan(
+        batch_sizes=deduped,
+        gpu_batch_sizes=gpu,
+        smoke_batch_sizes=smoke,
+        scope=scope,
+        largest_gpu_batch_size=max(gpu) if gpu else None,
+    )
+
+
+def build_results_envelope(plan: BatchSweepPlan) -> Dict[str, Any]:
+    """Create the shared result payload header for all container benchmarks."""
+    return {
+        "batch_sizes": list(plan.batch_sizes),
+        "batch_scopes": [classify_batch_scope(b) for b in plan.batch_sizes],
+        "validation": plan.validation_metadata(),
+        "xtructure": {},
+        "python": {},
+        "environment": get_system_info(),
+    }
+
+
+def select_gpu_report_indices(results: Dict[str, Any]) -> List[int]:
+    """Return GPU-eligible (>= 1,024) batch indices sorted ascending by batch size."""
+    batch_sizes = results.get("batch_sizes", [])
+    eligible = [
+        (int(size), idx)
+        for idx, size in enumerate(batch_sizes)
+        if int(size) >= GPU_WORKLOAD_MIN_BATCH_SIZE
+    ]
+    eligible.sort()
+    return [idx for _, idx in eligible]
+
+
+def select_smoke_indices(results: Dict[str, Any]) -> List[int]:
+    """Return below-floor (< 1,024) smoke batch indices sorted ascending by batch size."""
+    batch_sizes = results.get("batch_sizes", [])
+    smoke = [
+        (int(size), idx)
+        for idx, size in enumerate(batch_sizes)
+        if int(size) < GPU_WORKLOAD_MIN_BATCH_SIZE
+    ]
+    smoke.sort()
+    return [idx for _, idx in smoke]
+
+
+def list_container_result_files(results_dir: Path = RESULTS_DIR) -> List[Path]:
+    """Return existing result JSON files for the four standard container benchmarks."""
+    return [
+        results_dir / filename
+        for filename in CONTAINER_RESULT_FILENAMES
+        if (results_dir / filename).exists()
+    ]
 
 
 def human_format(num, pos=None):
@@ -57,9 +165,24 @@ def validate_results_schema(results: Dict[str, Any]) -> None:
         "results must contain dict 'python'"
     )
 
-    # Optional environment info
+    # Optional environment and GPU workload validation metadata
     if "environment" in results:
         assert isinstance(results["environment"], dict), "environment must be a dict"
+    if "batch_scopes" in results:
+        batch_scopes = results["batch_scopes"]
+        assert isinstance(batch_scopes, list) and len(batch_scopes) == len(batch_sizes), (
+            "batch_scopes must align with batch_sizes"
+        )
+        expected_scopes = [classify_batch_scope(int(b)) for b in batch_sizes]
+        assert batch_scopes == expected_scopes, (
+            f"batch_scopes mismatch: {batch_scopes} vs {expected_scopes}"
+        )
+    if "validation" in results:
+        validation = results["validation"]
+        assert isinstance(validation, dict), "validation must be a dict"
+        assert validation.get("gpu_min_batch_size") == GPU_WORKLOAD_MIN_BATCH_SIZE, (
+            "validation.gpu_min_batch_size mismatch"
+        )
 
     x_ops = set(results["xtructure"].keys())
     p_ops = set(results["python"].keys())
@@ -300,17 +423,13 @@ def run_linear_container_benchmarks(
     title: str,
 ) -> None:
     """Run the shared Queue/Stack benchmark shape."""
-    batch_sizes = batch_sizes or [2**10, 2**12, 2**14]
+    plan = resolve_batch_sizes(batch_sizes)
+    resolved_batch_sizes = list(plan.batch_sizes)
 
     check_system_load()
 
-    results: Dict[str, Any] = {
-        "batch_sizes": batch_sizes,
-        "xtructure": {},
-        "python": {},
-        "environment": get_system_info(),
-    }
-    max_size = int(max(batch_sizes) * 2)
+    results = build_results_envelope(plan)
+    max_size = int(max(resolved_batch_sizes) * 2)
 
     print(f"Running {container_name} Benchmarks...")
     try:
@@ -322,7 +441,7 @@ def run_linear_container_benchmarks(
     add_key = f"{add_method}_ops_per_sec"
     remove_key = f"{remove_method}_ops_per_sec"
 
-    for batch_size in batch_sizes:
+    for batch_size in resolved_batch_sizes:
         print(f"  Batch Size: {batch_size}")
         key = jax.random.PRNGKey(batch_size)
         values_device = BenchmarkValue.random(shape=(batch_size,), key=key)
@@ -386,8 +505,7 @@ def run_linear_container_benchmarks(
     print_results_table(results, title)
 
 
-def print_results_table(results: Dict[str, Any], title: str):
-    """Print benchmark results as a plain text table."""
+def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str) -> None:
     batch_sizes = results.get("batch_sizes", [])
     xtructure_results = results.get("xtructure", {})
     python_results = results.get("python", {})
@@ -395,7 +513,8 @@ def print_results_table(results: Dict[str, Any], title: str):
     operations = list(xtructure_results.keys())
     rows = []
 
-    for i, size in enumerate(batch_sizes):
+    for i in indices:
+        size = batch_sizes[i]
         for op in operations:
             op_name = op.replace("_ops_per_sec", "")
 
@@ -458,3 +577,17 @@ def print_results_table(results: Dict[str, Any], title: str):
     print(format_row(tuple("-" * width for width in widths)))
     for row in rows:
         print(format_row(row))
+
+
+def print_results_table(results: Dict[str, Any], title: str):
+    """Print GPU-eligible benchmark results separately from below-floor CLI smoke runs."""
+    gpu_indices = select_gpu_report_indices(results)
+    smoke_indices = select_smoke_indices(results)
+    if gpu_indices:
+        _print_indexed_table(results, gpu_indices, title)
+    if smoke_indices:
+        smoke_title = (
+            f"{title} [CLI Smoke Check (< {GPU_WORKLOAD_MIN_BATCH_SIZE:,}); "
+            "excluded from GPU performance]"
+        )
+        _print_indexed_table(results, smoke_indices, smoke_title)
