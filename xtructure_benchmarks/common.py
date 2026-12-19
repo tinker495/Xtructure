@@ -183,6 +183,16 @@ def validate_results_schema(results: Dict[str, Any]) -> None:
         assert validation.get("gpu_min_batch_size") == GPU_WORKLOAD_MIN_BATCH_SIZE, (
             "validation.gpu_min_batch_size mismatch"
         )
+    if "batch_metadata" in results:
+        batch_metadata = results["batch_metadata"]
+        assert isinstance(batch_metadata, list) and len(batch_metadata) == len(batch_sizes), (
+            "batch_metadata must align with batch_sizes"
+        )
+        for entry, expected_size in zip(batch_metadata, batch_sizes):
+            assert isinstance(entry, dict), "each batch_metadata entry must be a dict"
+            assert int(entry["batch_size"]) == int(expected_size), (
+                f"batch_metadata batch_size mismatch: {entry['batch_size']} vs {expected_size}"
+            )
 
     x_ops = set(results["xtructure"].keys())
     p_ops = set(results["python"].keys())
@@ -363,13 +373,27 @@ def run_jax_trials(
 
 
 def run_python_trials(
-    func: Callable[[], Any], trials: int = 10, warmup: int = 5, disable_gc: bool = False
+    func: Callable[..., Any],
+    trials: int = 10,
+    warmup: int = 5,
+    disable_gc: bool = False,
+    setup: Optional[Callable[[], Any]] = None,
 ) -> List[float]:
-    """Run a Python function multiple times and return per-trial durations."""
+    """Run a Python function multiple times and return per-trial durations.
+
+    When ``setup`` is given, it runs before the timer starts on every warmup and
+    timed trial and its return value is passed to ``func`` so container setup or
+    copying is never billed to the timed operation.
+    """
+
+    def _run_once(state: Any) -> Any:
+        return func() if setup is None else func(state)
 
     # Warmup
     for _ in range(max(1, warmup)):
-        func()
+        state = setup() if setup is not None else None
+        result = _run_once(state)
+        del result, state
         gc.collect()
 
     durations: List[float] = []
@@ -392,10 +416,12 @@ def run_python_trials(
                 # to start from clean slate, but let GC run during execution.
                 gc.collect()
 
+            state = setup() if setup is not None else None
             start = time.perf_counter()
-            func()
+            result = _run_once(state)
             end = time.perf_counter()
             durations.append(end - start)
+            del result, state
     finally:
         if disable_gc and gc_was_enabled:
             gc.enable()
@@ -415,21 +441,22 @@ def run_linear_container_benchmarks(
     add_method: str,
     remove_method: str,
     python_add: Callable[[List[PythonBenchmarkValue]], Any],
-    python_remove: Callable[[List[PythonBenchmarkValue], int], Any],
+    python_remove_setup: Callable[[List[PythonBenchmarkValue]], Any],
+    python_remove: Callable[[Any, int], Any],
     mode: str = "kernel",
     trials: int = 10,
     batch_sizes: Optional[List[int]] = None,
     output_path: str | Path,
     title: str,
 ) -> None:
-    """Run the shared Queue/Stack benchmark shape."""
+    """Run the shared Queue/Stack benchmark shape with per-batch isolated capacity."""
     plan = resolve_batch_sizes(batch_sizes)
     resolved_batch_sizes = list(plan.batch_sizes)
 
     check_system_load()
 
     results = build_results_envelope(plan)
-    max_size = int(max(resolved_batch_sizes) * 2)
+    results["batch_metadata"] = []
 
     print(f"Running {container_name} Benchmarks...")
     try:
@@ -452,7 +479,10 @@ def run_linear_container_benchmarks(
         def materialize_items(include_preprocessing: bool):
             return to_python_values(values_device) if include_preprocessing else precomputed_items
 
-        container = container_class.build(max_size=max_size, value_class=BenchmarkValue)
+        # Size each container solely from its own batch_size so sweep composition never
+        # changes storage capacity or packed layout for the same batch size.
+        requested_capacity = batch_size * 2
+        container = container_class.build(max_size=requested_capacity, value_class=BenchmarkValue)
 
         def add_args_supplier():
             return (jax.device_put(values_host),) if mode == "e2e" else (values_device,)
@@ -486,14 +516,31 @@ def run_linear_container_benchmarks(
         add_durations = run_python_trials(python_add_op, trials=trials)
         add_stats = throughput_stats(batch_size, add_durations)
 
-        def python_remove_op():
-            return python_remove(materialize_items(mode == "e2e"), batch_size)
-
-        remove_durations = run_python_trials(python_remove_op, trials=trials)
+        # Build the populated host baseline container outside the timer so remove latency
+        # excludes initial container construction and matches JAX's pre-filled container.
+        # Consistent with benchmark_heapq_delete, remove-side e2e only adds D2H transfer
+        # on JAX because the pre-populated host Python container already returns host items.
+        remove_durations = run_python_trials(
+            lambda py_container: python_remove(py_container, batch_size),
+            trials=trials,
+            setup=lambda: python_remove_setup(precomputed_items),
+        )
         remove_stats = throughput_stats(batch_size, remove_durations)
 
         results["python"].setdefault(add_key, []).append(add_stats)
         results["python"].setdefault(remove_key, []).append(remove_stats)
+        results["batch_metadata"].append(
+            {
+                "batch_size": batch_size,
+                "requested_capacity": requested_capacity,
+                "allocated_capacity": int(container.max_size),
+                "initial_occupancy": {
+                    add_method: 0,
+                    remove_method: int(filled_container.size),
+                },
+                "active_items": batch_size,
+            }
+        )
 
     validate_results_schema(results)
     output = Path(output_path)
@@ -505,8 +552,25 @@ def run_linear_container_benchmarks(
     print_results_table(results, title)
 
 
+def _capacity_label(meta: Optional[Dict[str, Any]], op_name: str) -> str:
+    if not meta:
+        return "-"
+    regimes = meta.get("regimes")
+    if isinstance(regimes, dict):
+        regime_key = "multilevel_sift" if op_name.startswith("multilevel_") else "single_block"
+        regime = regimes.get(regime_key)
+        if isinstance(regime, dict):
+            return f"{int(regime['allocated_capacity']):,} (b={int(regime['branch_size'])})"
+    if "allocated_capacity" in meta:
+        return f"{int(meta['allocated_capacity']):,}"
+    if "allocated_slots" in meta:
+        return f"{int(meta['allocated_slots']):,} slots"
+    return "-"
+
+
 def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str) -> None:
     batch_sizes = results.get("batch_sizes", [])
+    batch_metadata = results.get("batch_metadata")
     xtructure_results = results.get("xtructure", {})
     python_results = results.get("python", {})
 
@@ -515,8 +579,14 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
 
     for i in indices:
         size = batch_sizes[i]
+        meta = (
+            batch_metadata[i]
+            if isinstance(batch_metadata, list) and i < len(batch_metadata)
+            else None
+        )
         for op in operations:
             op_name = op.replace("_ops_per_sec", "")
+            cap_label = _capacity_label(meta, op_name)
 
             # Add row for xtructure
             xtructure_data = xtructure_results.get(op, [])[i]
@@ -533,6 +603,7 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
             rows.append(
                 (
                     f"{size:,}",
+                    cap_label,
                     op_name,
                     "xtructure",
                     human_format(xtructure_perf),
@@ -556,6 +627,7 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
             rows.append(
                 (
                     "",
+                    "",
                     op_name,
                     "python",
                     human_format(python_perf),
@@ -564,7 +636,15 @@ def _print_indexed_table(results: Dict[str, Any], indices: List[int], title: str
                 )
             )
 
-    headers = ("Batch Size", "Operation", "Implementation", "Ops/Sec (Median)", "IQR", "P99")
+    headers = (
+        "Batch Size",
+        "Capacity",
+        "Operation",
+        "Implementation",
+        "Ops/Sec (Median)",
+        "IQR",
+        "P99",
+    )
     widths = [len(header) for header in headers]
     for row in rows:
         widths = [max(width, len(value)) for width, value in zip(widths, row)]

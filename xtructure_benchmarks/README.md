@@ -36,7 +36,7 @@ This will:
 4. Save the graphs as `.png` image files.
 
 Fairness controls:
-- `--mode kernel` measures just the kernel execution; `--mode e2e` also keeps data marshaling/device transfer costs inside the timed region for both xtructure and Python baselines.
+- `--mode kernel` measures just the kernel execution; `--mode e2e` includes input marshaling/H2D transfer for input-taking operations (`insert`, `lookup`, `enqueue`, `push`) on both sides and D2H output transfer on xtructure for operations returning results to the host (`lookup`, `delete`, `dequeue`, `pop`, where pre-populated Python containers already reside on the host).
 - Heap benchmarks now default to `--python-heap-insert-mode auto`, timing both bulk heapify and incremental pushes and choosing the faster path as the baseline.
 
 ## Output

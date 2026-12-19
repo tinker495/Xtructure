@@ -18,8 +18,11 @@ def _python_enqueue(items: List[PythonBenchmarkValue]):
     return d
 
 
-def _python_dequeue(items: List[PythonBenchmarkValue], batch_size: int):
-    d = deque(items)
+def _python_dequeue_setup(items: List[PythonBenchmarkValue]) -> deque[PythonBenchmarkValue]:
+    return deque(items)
+
+
+def _python_dequeue(d: deque[PythonBenchmarkValue], batch_size: int):
     results = []
     for _ in range(batch_size):
         if d:
@@ -35,6 +38,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
         add_method="enqueue",
         remove_method="dequeue",
         python_add=_python_enqueue,
+        python_remove_setup=_python_dequeue_setup,
         python_remove=_python_dequeue,
         mode=mode,
         trials=trials,

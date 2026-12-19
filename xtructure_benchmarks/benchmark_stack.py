@@ -17,8 +17,11 @@ def _python_push(items: List[PythonBenchmarkValue]):
     return stack
 
 
-def _python_pop(items: List[PythonBenchmarkValue], batch_size: int):
-    stack = list(items)
+def _python_pop_setup(items: List[PythonBenchmarkValue]) -> List[PythonBenchmarkValue]:
+    return list(items)
+
+
+def _python_pop(stack: List[PythonBenchmarkValue], batch_size: int):
     results = []
     for _ in range(batch_size):
         if stack:
@@ -34,6 +37,7 @@ def run_benchmarks(mode: str = "kernel", trials: int = 10, batch_sizes: Optional
         add_method="push",
         remove_method="pop",
         python_add=_python_push,
+        python_remove_setup=_python_pop_setup,
         python_remove=_python_pop,
         mode=mode,
         trials=trials,
