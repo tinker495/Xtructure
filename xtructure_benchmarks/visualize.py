@@ -27,6 +27,17 @@ def plot_performance(results_path: Path):
     gpu_indices = select_gpu_report_indices(data)
     data_structure_name = results_path.stem.split("_")[0].capitalize()
     if not gpu_indices:
+        removed_plots = []
+        for stale_plot in sorted(
+            results_path.parent.glob(f"{data_structure_name.lower()}_*_performance.png")
+        ):
+            stale_plot.unlink()
+            removed_plots.append(stale_plot.name)
+        if removed_plots:
+            print(
+                f"Removed stale GPU performance plot(s) for {data_structure_name}: "
+                f"{', '.join(removed_plots)}"
+            )
         print(
             f"Skipping GPU performance plots for {data_structure_name}: "
             f"no batch sizes >= {GPU_WORKLOAD_MIN_BATCH_SIZE:,} (smoke only)."

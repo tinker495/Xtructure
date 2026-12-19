@@ -173,7 +173,7 @@ def main(
     results_dir.mkdir(exist_ok=True)
 
     # Validate batch_sizes once at the suite boundary so empty/non-positive inputs fail fast.
-    resolve_batch_sizes(parse_batch_sizes(batch_sizes))
+    batch_plan = resolve_batch_sizes(parse_batch_sizes(batch_sizes))
 
     # 1. Find and run all benchmark scripts
     benchmark_scripts = sorted(benchmarks_dir.glob("benchmark_*.py"))
@@ -203,7 +203,15 @@ def main(
     else:
         print(f"Warning: Visualization script not found at {visualize_script}")
 
-    print("\n✅ All benchmarks and visualizations completed successfully!")
+    if not batch_plan.gpu_batch_sizes:
+        print(
+            "\n✅ CLI smoke benchmarks completed "
+            f"(GPU plots skipped for batch sizes < {GPU_WORKLOAD_MIN_BATCH_SIZE:,})."
+        )
+    elif visualize_script.exists():
+        print("\n✅ All benchmarks and visualizations completed successfully!")
+    else:
+        print("\n✅ All benchmarks completed (visualization script not found).")
 
     display_summary_table()
 

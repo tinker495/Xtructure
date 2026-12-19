@@ -43,8 +43,8 @@ Fairness controls:
 
 All output files are saved in the `xtructure_benchmarks/results/` directory.
 
-- **JSON Files (`*_results.json`)**: These files contain the raw benchmark data, measuring "operations per second" for both the `xtructure` and standard Python implementations across different batch sizes.
-- **PNG Files (`*_performance.png`)**: These files are graphical visualizations of the performance data.
+- **JSON Files (`hashtable_results.json`, `heap_results.json`, `queue_results.json`, `stack_results.json`)**: These four standard container result files contain the raw benchmark data, measuring "operations per second" for both the `xtructure` and standard Python implementations across batch sizes. `run_all.py` and `visualize.py` read only these four standard files so stray JSON artifacts in `results/` are ignored.
+- **PNG Files (`*_performance.png`)**: These files are graphical visualizations generated for GPU-eligible batch sizes (`>= 1,024`). Smoke-only runs (`< 1,024`) skip plotting and remove any stale PNGs for that container so results stay consistent with the latest JSON.
   - **X-axis**: Batch Size (on a log base 2 scale)
   - **Y-axis**: Operations per Second (on a log scale)
   - **Interpretation**: Higher values on the y-axis indicate better performance. The graphs clearly illustrate the performance difference as the amount of data processed in parallel increases.
