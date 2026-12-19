@@ -58,8 +58,11 @@ def pack_uint16_to_uint32(u16: Any) -> jnp.ndarray:
 def leaf_to_bytes(leaf: Any) -> jnp.ndarray:
     """Convert an array-like leaf to a flat byte array."""
     leaf = jnp.asarray(leaf)
-    if dtype_kind(leaf.dtype) is DTypeKind.BOOL:
+    kind = dtype_kind(leaf.dtype)
+    if kind is DTypeKind.BOOL:
         leaf = leaf.astype(jnp.uint8)
+    elif kind is DTypeKind.FLOAT:
+        leaf = _canonicalize_float_zero(leaf, leaf.dtype)
     return jax.lax.bitcast_convert_type(leaf, jnp.uint8).reshape(-1)
 
 
@@ -97,6 +100,12 @@ def bytes_to_uint32(byte_array: Any) -> jnp.ndarray:
     return jax.lax.bitcast_convert_type(chunks, jnp.uint32).reshape(-1)
 
 
+def _canonicalize_float_zero(value: Any, dtype: Any) -> jnp.ndarray:
+    """Map IEEE ``-0.0`` to ``+0.0`` while keeping ``NaN`` bit patterns untouched."""
+    arr = jnp.asarray(value, dtype=dtype)
+    return jnp.where(arr == 0, jnp.zeros((), dtype=dtype), arr)
+
+
 def _uint_lane_policy(dtype):
     """Return ``(staging_cast, pack_mode)`` for a primitive JAX dtype.
 
@@ -125,12 +134,22 @@ def _uint_lane_policy(dtype):
     if kind is DTypeKind.FLOAT:
         if dtype == jnp.float32:
             return (
-                lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint32)
+                lambda v: jax.lax.bitcast_convert_type(
+                    _canonicalize_float_zero(v, jnp.float32), jnp.uint32
+                )
             ), "passthrough"
         if dtype == jnp.float64:
-            return (lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint64)), "u64_split"
+            return (
+                lambda v: jax.lax.bitcast_convert_type(
+                    _canonicalize_float_zero(v, jnp.float64), jnp.uint64
+                )
+            ), "u64_split"
         if dtype in (jnp.float16, jnp.bfloat16):
-            return (lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint16)), "u16_pack"
+            return (
+                lambda v: jax.lax.bitcast_convert_type(
+                    _canonicalize_float_zero(v, dtype), jnp.uint16
+                )
+            ), "u16_pack"
 
     raise TypeError(f"Unsupported DType Kind for value uint32 encoding: {dtype!r}.")
 
@@ -298,6 +317,56 @@ def hash_fast_uint32ed_batched(rows, seed=jnp.uint32(0)):
     combined ^= jnp.uint32(k << 2)
     combined ^= seed
     return _avalanche32(combined)
+
+
+def _is_hash_payload_leaf(node: Any) -> bool:
+    return node is None or isinstance(node, XtructurableBase)
+
+
+def hash_tree_with_uint32ed(value: Any, seed: int = 0) -> tuple[jax.Array, jax.Array]:
+    """Hash a single ``XtructurableBase``, array, or mixed PyTree into ``(hash, uint32ed)``."""
+    if isinstance(value, XtructurableBase):
+        return value.hash_with_uint32ed(seed)
+    leaves, _ = jax.tree_util.tree_flatten(value, is_leaf=_is_hash_payload_leaf)
+    if not leaves:
+        raise ValueError("Cannot hash an empty PyTree.")
+    pieces: list[jax.Array] = []
+    for leaf in leaves:
+        if leaf is None:
+            raise TypeError("Cannot hash a PyTree containing `None` leaves.")
+        pieces.append(leaf.uint32ed if isinstance(leaf, XtructurableBase) else tree_to_uint32(leaf))
+    uint32ed = jnp.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+    hash_value = hash_fast_uint32ed(uint32ed, jnp.asarray(seed, dtype=jnp.uint32))
+    return hash_value, uint32ed
+
+
+def hash_batched_tree_with_uint32ed(
+    values: Any,
+    batch_len: int | None = None,
+    seed: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Hash a batched ``XtructurableBase``, array, or mixed PyTree into ``(hashes, uint32ed)``."""
+    if isinstance(values, XtructurableBase):
+        return values.hash_with_uint32ed(seed)
+    leaves, _ = jax.tree_util.tree_flatten(values, is_leaf=_is_hash_payload_leaf)
+    if not leaves:
+        raise ValueError("Cannot hash an empty PyTree.")
+    if any(leaf is None for leaf in leaves):
+        raise TypeError("Cannot hash a PyTree containing `None` leaves.")
+    if batch_len is None:
+        first = leaves[0]
+        batch_len = (
+            first.shape[0] if isinstance(first, XtructurableBase) else jnp.asarray(first).shape[0]
+        )
+    pieces = [
+        leaf.uint32ed
+        if isinstance(leaf, XtructurableBase)
+        else batched_tree_to_uint32_rows(leaf, batch_len)
+        for leaf in leaves
+    ]
+    uint32ed = jnp.concatenate(pieces, axis=1) if len(pieces) > 1 else pieces[0]
+    hash_value = hash_fast_uint32ed_batched(uint32ed, jnp.asarray(seed, dtype=jnp.uint32))
+    return hash_value, uint32ed
 
 
 # ---------------------------------------------------------------------------

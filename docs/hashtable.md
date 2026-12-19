@@ -80,10 +80,11 @@ print(f"HashTable: Single item inserted? {was_inserted}")
 *   **Bucketed Double Hashing**: Uses `bucket_size` (an internal constant, typically small e.g. 2-4) slots per bucket to resolve collisions. If a bucket is full, double hashing determines the next bucket to probe.
 *   **Static config fields**: `HashTable` is a `@base_dataclass` with `static_fields` including `bucket_size` and `max_probes`, so internal JIT code can use `table.bucket_size` / `table.max_probes` directly (no need to pass them through every call). Keep them as Python `int` values (hashable), not JAX arrays.
 *   **`HashTable.build(dataclass, seed, capacity, bucket_size=2)`**:
-    *   `dataclass`: The *class* of your custom data structure (e.g., `MyDataValue`). An instance of this class (e.g., `MyDataValue.default()`) is used internally to define the table structure.
+    *   `dataclass`: Key specification — an `Xtructurable` subclass, a `jax.ShapeDtypeStruct` (per-item shape/dtype), or an arbitrary non-empty PyTree of both. Used internally to allocate backing storage and validate key structure/dtype/item-shape contracts.
     *   `seed`: Integer seed for hashing.
     *   `capacity`: Desired user capacity. The internal capacity (`_capacity`) will be larger to accommodate collisions (specifically, `int(HASH_SIZE_MULTIPLIER * capacity / bucket_size)`).
     *   `bucket_size`: Number of slots per bucket.
+    *   Floating-point zero canonicalization: IEEE `-0.0` is canonicalized to `+0.0` during lane encoding so `-0.0` hashes identically to `+0.0`, while `NaN != NaN` lookup semantics are preserved.
 *   **`HashTable.parallel_insert(table, inputs, filled_mask=None)`**:
     *   `inputs`: A PyTree (or batch of PyTrees) of items to insert.
     *   `filled_mask`: A boolean JAX array indicating which entries in `inputs` are valid. If `None`, all inputs are considered valid.
@@ -94,7 +95,7 @@ print(f"HashTable: Single item inserted? {was_inserted}")
         *   `idxs`: Slot indices for the present representatives, also mapped to their duplicates. A failed placement has no valid slot.
 *   **`HashTable.lookup(table, item_to_lookup)`**:
     *   Returns `idx` (a `HashIdx` object with `.index`) and `found` (boolean).
-    *   If `found` is true, the item can be retrieved from `table.table[idx.index]`.
+    *   If `found` is true, the item can be retrieved via `table[idx]`.
 *   **`HashTable.lookup_parallel(table, inputs, filled=True, probe=None, *, assume_unique=False)`**:
     *   Deduplicates active duplicates in `inputs` within the same uint32 hash pass by default (`assume_unique=False`), probes the table at most once per distinct state, and restores the representative `(idxs, founds)` result to every active duplicate row.
     *   Set `assume_unique=True` when active entries in `inputs` have already been deduplicated upstream (e.g. via `xnp.unique_mask`).

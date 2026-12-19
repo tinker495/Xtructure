@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import jax
+
     from xtructure.core.layout.types import InstanceLayout
 
 
@@ -21,5 +23,13 @@ class XtructurableBase:
 
         @property
         def layout(self) -> InstanceLayout: ...
+
+        @property
+        def shape(self) -> tuple[int, ...]: ...
+
+        @property
+        def uint32ed(self) -> jax.Array: ...
+
+        def hash_with_uint32ed(self, seed: int = 0) -> tuple[jax.Array, jax.Array]: ...
 
         def check_invariants(self) -> None: ...
