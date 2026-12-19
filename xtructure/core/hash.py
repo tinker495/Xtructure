@@ -24,6 +24,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from xtructure.core.base import XtructurableBase
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
@@ -58,9 +59,8 @@ def pack_uint16_to_uint32(u16: Any) -> jnp.ndarray:
 def leaf_to_bytes(leaf: Any) -> jnp.ndarray:
     """Convert an array-like leaf to a flat byte array."""
     leaf = jnp.asarray(leaf)
-    if dtype_kind(leaf.dtype) is DTypeKind.BOOL:
-        leaf = leaf.astype(jnp.uint8)
-    return jax.lax.bitcast_convert_type(leaf, jnp.uint8).reshape(-1)
+    cast, _ = _uint_lane_policy(leaf.dtype)
+    return jax.lax.bitcast_convert_type(cast(leaf), jnp.uint8).reshape(-1)
 
 
 def tree_to_bytes(value: Any) -> jnp.ndarray:
@@ -97,6 +97,17 @@ def bytes_to_uint32(byte_array: Any) -> jnp.ndarray:
     return jax.lax.bitcast_convert_type(chunks, jnp.uint32).reshape(-1)
 
 
+def canonical_float_bits(value: jax.Array) -> jax.Array:
+    """Clear only IEEE negative zero, even on devices that flush subnormals."""
+    width = value.dtype.itemsize * 8
+    bits = jax.lax.bitcast_convert_type(value, jnp.dtype(f"uint{width}"))
+    # Unsigned-zero float8 formats reserve 0x80 for a nonzero value or NaN.
+    if width == 8 and np.asarray(-0.0, dtype=value.dtype).view(np.uint8) != 0x80:
+        return bits
+    negative_zero = jnp.asarray(1 << (width - 1), dtype=bits.dtype)
+    return jnp.where(bits == negative_zero, 0, bits)
+
+
 def _uint_lane_policy(dtype):
     """Return ``(staging_cast, pack_mode)`` for a primitive JAX dtype.
 
@@ -123,16 +134,23 @@ def _uint_lane_policy(dtype):
             return (lambda v: jnp.asarray(v).astype(jnp.uint64)), "u64_split"
 
     if kind is DTypeKind.FLOAT:
+        if jnp.finfo(dtype).bits == 8:
+            return canonical_float_bits, "byte_pack"
         if dtype == jnp.float32:
-            return (
-                lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint32)
-            ), "passthrough"
+            return canonical_float_bits, "passthrough"
         if dtype == jnp.float64:
-            return (lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint64)), "u64_split"
+            return canonical_float_bits, "u64_split"
         if dtype in (jnp.float16, jnp.bfloat16):
-            return (lambda v: jax.lax.bitcast_convert_type(jnp.asarray(v), jnp.uint16)), "u16_pack"
+            return canonical_float_bits, "u16_pack"
 
     raise TypeError(f"Unsupported DType Kind for value uint32 encoding: {dtype!r}.")
+
+
+def validate_hash_dtype(dtype: jnp.dtype) -> None:
+    """Reject unsupported or lossy key specifications before allocating storage."""
+    if jax.dtypes.canonicalize_dtype(dtype) != dtype:
+        raise TypeError(f"HashTable key dtype {dtype} requires JAX x64 mode.")
+    _uint_lane_policy(dtype)
 
 
 def _scalar_pack(staged: jnp.ndarray, mode: str) -> jnp.ndarray:
@@ -163,8 +181,7 @@ def _row_pack(staged: jnp.ndarray, mode: str, batch_len: int) -> jnp.ndarray:
 
 def leaf_to_uint32(leaf: Any) -> jnp.ndarray:
     """Convert a single PyTree leaf to the canonical ``uint32`` representation."""
-    if not hasattr(leaf, "dtype"):
-        return bytes_to_uint32(leaf_to_bytes(leaf))
+    leaf = jnp.asarray(leaf)
     cast, mode = _uint_lane_policy(leaf.dtype)
     return _scalar_pack(cast(leaf), mode)
 
@@ -172,8 +189,7 @@ def leaf_to_uint32(leaf: Any) -> jnp.ndarray:
 @jax.jit
 def tree_to_uint32(value: Any) -> jnp.ndarray:
     """Convert a PyTree to a flat canonical ``uint32`` array."""
-    uint32_leaves = jax.tree_util.tree_map(leaf_to_uint32, value)
-    flat_leaves, _ = jax.tree_util.tree_flatten(uint32_leaves)
+    flat_leaves = [leaf_to_uint32(leaf) for leaf in jax.tree.leaves(value)]
     if len(flat_leaves) == 0:
         return jnp.zeros((0,), dtype=jnp.uint32)
     return jnp.concatenate(flat_leaves)
@@ -216,9 +232,7 @@ def split_uint64_rows_to_uint32(rows: Any) -> jnp.ndarray:
     return jnp.stack((lo, hi), axis=-1).reshape(rows.shape[0], rows.shape[1] * 2)
 
 
-def batched_leaf_to_uint32_rows(
-    leaf: Any, batch_len: int, *, normalize_float_zero: bool = False
-) -> jnp.ndarray:
+def batched_leaf_to_uint32_rows(leaf: Any, batch_len: int) -> jnp.ndarray:
     """Convert a batched PyTree leaf into row-wise canonical ``uint32`` lanes.
 
     Padding is applied per row and per leaf, matching the scalar ``uint32ed``
@@ -231,19 +245,17 @@ def batched_leaf_to_uint32_rows(
             f"leading batch dimension {batch_len}; got leaf shape {leaf.shape}."
         )
     cast, mode = _uint_lane_policy(leaf.dtype)
-    staged = cast(leaf)
-    if normalize_float_zero and dtype_kind(leaf.dtype) is DTypeKind.FLOAT:
-        # Floating-point comparisons can flush subnormals to zero on accelerators.
-        negative_zero = jnp.asarray(1 << (staged.dtype.itemsize * 8 - 1), dtype=staged.dtype)
-        staged = jnp.where(staged == negative_zero, 0, staged)
-    return _row_pack(staged, mode, batch_len)
+    return _row_pack(cast(leaf), mode, batch_len)
 
 
-def batched_tree_to_uint32_rows(value: Any, batch_len: int) -> jnp.ndarray:
+def batched_tree_to_uint32_rows(value: Any, batch_len: int | None = None) -> jnp.ndarray:
     """Return row-wise canonical ``uint32`` keys for a batched PyTree."""
-    uint32_leaves = [
-        batched_leaf_to_uint32_rows(leaf, batch_len) for leaf in jax.tree_util.tree_leaves(value)
-    ]
+    leaves = jax.tree.leaves(value)
+    if batch_len is None:
+        if not leaves or not leaves[0].ndim:
+            raise ValueError("Expected a PyTree with a leading batch axis.")
+        batch_len = leaves[0].shape[0]
+    uint32_leaves = [batched_leaf_to_uint32_rows(leaf, batch_len) for leaf in leaves]
     if not uint32_leaves:
         return jnp.zeros((batch_len, 0), dtype=jnp.uint32)
     return jnp.concatenate(uint32_leaves, axis=1)

@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import chex
 import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.protocol import Xtructurable
+from ..core.pytree_ops import tree_index
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
-    _check_probe_matches_inputs,
     _unique_groups_exact,
     _unique_mask_from_group_ids,
     get_new_idx_byterized,
@@ -21,10 +20,19 @@ from .hash_utils import (
 )
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
+if TYPE_CHECKING:
+    from .table import HashTable
+
+
+def _slot_matches(storage: Any, slot: jax.Array, key: Any) -> jax.Array:
+    """Compare data-bearing leaves only after a fingerprint hit."""
+    matches = jax.tree.map(lambda buf, query: jnp.all(buf[slot] == query), storage, key)
+    return jax.tree.reduce(jnp.logical_and, matches)
+
 
 def _hashtable_lookup_internal(
-    table: Any,
-    input: Xtructurable,
+    table: HashTable,
+    input: Any,
     idx: BucketIdx,
     probe_step: jax.Array,
     input_fingerprint: jax.Array,
@@ -61,7 +69,7 @@ def _hashtable_lookup_internal(
         candidate_flat = bucket_idx * bucket_size_u32 + first_match_slot
 
         def _compare_first() -> chex.Array:
-            return jnp.asarray(table.table[candidate_flat] == input, dtype=jnp.bool_)
+            return _slot_matches(table.table, candidate_flat, input)
 
         found_fast = jnp.logical_and(
             has_fp_match, jax.lax.cond(has_fp_match, _compare_first, lambda: jnp.bool_(False))
@@ -75,7 +83,7 @@ def _hashtable_lookup_internal(
                 flat = bucket_idx * bucket_size_u32 + off
                 return jax.lax.cond(
                     match,
-                    lambda: jnp.asarray(table.table[flat] == input, dtype=jnp.bool_),
+                    lambda: _slot_matches(table.table, flat, input),
                     lambda: jnp.bool_(False),
                 )
 
@@ -114,7 +122,7 @@ def _hashtable_lookup_internal(
 
 @jax.jit
 def _hashtable_lookup_bucket_jit(
-    table: Any, input: Xtructurable
+    table: HashTable, input: Any
 ) -> tuple[BucketIdx, jax.Array, jax.Array]:
     index, step, _uint32ed, fingerprint = get_new_idx_byterized(input, table._capacity, table.seed)
     idx = BucketIdx(index=index, slot_index=SLOT_IDX_DTYPE(0))
@@ -123,7 +131,7 @@ def _hashtable_lookup_bucket_jit(
 
 
 @jax.jit
-def _hashtable_lookup_jit(table: Any, input: Xtructurable) -> tuple[HashIdx, jax.Array]:
+def _hashtable_lookup_jit(table: HashTable, input: Any) -> tuple[HashIdx, jax.Array]:
     idx, found, _ = _hashtable_lookup_bucket_jit(table, input)
     bucket_size_u32 = SIZE_DTYPE(table.bucket_size)
     return HashIdx(index=idx.index * bucket_size_u32 + idx.slot_index), found
@@ -137,17 +145,14 @@ _PROLOGUE_PROBE_ROUNDS = 2
 
 
 def _hashtable_lookup_parallel_internal(
-    table: Any,
-    inputs: Xtructurable,
+    table: HashTable,
+    inputs: Any,
     idxs: BucketIdx,
     probe_steps: jax.Array,
     fingerprints: jax.Array,
     founds: jax.Array,
-    active: jax.Array | None = None,
+    active: jax.Array,
 ) -> tuple[BucketIdx, jax.Array]:
-    if active is None:
-        active = jnp.ones(inputs.shape, dtype=jnp.bool_)
-
     bucket_size = int(table.bucket_size)
     max_probes_u32 = SIZE_DTYPE(int(table.max_probes))
     capacity = jnp.asarray(table._capacity, dtype=SIZE_DTYPE)
@@ -158,8 +163,8 @@ def _hashtable_lookup_parallel_internal(
 
     bucket_indices = jnp.asarray(idxs.index, dtype=SIZE_DTYPE)
     out_slots = jnp.asarray(idxs.slot_index, dtype=SIZE_DTYPE)
-    cur_slot = jnp.zeros(inputs.shape, dtype=SIZE_DTYPE)
-    probes = jnp.zeros(inputs.shape, dtype=SIZE_DTYPE)
+    cur_slot = jnp.zeros_like(active, dtype=SIZE_DTYPE)
+    probes = jnp.zeros_like(active, dtype=SIZE_DTYPE)
 
     def _cond(
         val: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
@@ -193,10 +198,10 @@ def _hashtable_lookup_parallel_internal(
         first_match_slot = jnp.argmax(fp_matches, axis=1).astype(SIZE_DTYPE)
         candidate_flat = bucket_indices * bucket_size_u32 + first_match_slot
 
-        def _maybe_compare(has_match: jax.Array, flat: jax.Array, inp: Xtructurable) -> jax.Array:
+        def _maybe_compare(has_match: jax.Array, flat: jax.Array, inp: Any) -> jax.Array:
             return jax.lax.cond(
                 has_match,
-                lambda: jnp.asarray(table.table[flat] == inp, dtype=jnp.bool_),
+                lambda: _slot_matches(table.table, flat, inp),
                 lambda: jnp.bool_(False),
             )
 
@@ -264,31 +269,14 @@ def _empty_lookup_result(
     )
 
 
-def _validate_batch_and_probe(
-    inputs: Xtructurable,
-    probe: HashTableProbe | None,
-) -> tuple[tuple[int, ...], int]:
-    batch_shape = inputs.shape
-    if len(batch_shape) != 1:
-        raise ValueError(f"lookup_parallel expects a 1D batch, got shape {batch_shape}")
+def _resolve_probe(table: HashTable, inputs: Any, probe: HashTableProbe | None) -> HashTableProbe:
     if probe is not None:
-        _check_probe_matches_inputs(probe, inputs)
-    return batch_shape, batch_shape[0]
-
-
-def _resolve_probe(
-    table: Any,
-    inputs: Xtructurable,
-    probe: HashTableProbe | None,
-) -> HashTableProbe:
-    if probe is not None:
-        _check_probe_matches_inputs(probe, inputs)
         return probe
     return get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
 
 
 def _resolve_slots(
-    table: Any, inputs: Xtructurable, probe: HashTableProbe, active: jax.Array
+    table: HashTable, inputs: Any, probe: HashTableProbe, active: jax.Array
 ) -> ResolvedHashSlots:
     # Keep the bucket and slot separate: an exhausted miss can have slot == bucket_size.
     bucket, found = _hashtable_lookup_parallel_internal(
@@ -305,22 +293,21 @@ def _resolve_slots(
 
 @jax.jit
 def _resolve_parallel_jit(
-    table: Any, inputs: Xtructurable, filled: jax.Array
+    table: HashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
-    shape, size = _validate_batch_and_probe(inputs, None)
-    if filled.shape != shape or filled.dtype != jnp.bool_:
-        raise ValueError("filled must be a boolean vector aligned with inputs")
-    if size == 0:
+    shape = filled.shape
+    if shape[0] == 0:
         idx, found = _empty_lookup_result(shape)
         return idx, found, ResolvedHashSlots.default(shape)
-    slots = _resolve_slots(table, inputs, _resolve_probe(table, inputs, None), filled)
+    local_probe = get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
+    slots = _resolve_slots(table, inputs, local_probe, filled)
     flat = slots.bucket.index * SIZE_DTYPE(table.bucket_size) + slots.bucket.slot_index
     return HashIdx(index=jnp.where(filled, flat, SIZE_DTYPE(0))), slots.found, slots
 
 
 def _lookup_parallel_from_probe(
-    table: Any,
-    inputs: Xtructurable,
+    table: HashTable,
+    inputs: Any,
     probe: HashTableProbe,
     filled: chex.Array | None,
     *,
@@ -331,16 +318,14 @@ def _lookup_parallel_from_probe(
     Probes the table at most once per distinct active state and gathers the
     representative ``(HashIdx, found)`` back to every active duplicate row.
     """
-    batch_shape, batch_len = _validate_batch_and_probe(inputs, None)
-    if batch_len == 0:
-        if filled is not None:
-            filled_arr = jnp.asarray(filled, dtype=jnp.bool_)
-            if filled_arr.ndim not in (0, 1) or (
-                filled_arr.ndim == 1 and filled_arr.shape != batch_shape
-            ):
-                raise ValueError(
-                    f"filled shape {filled_arr.shape} does not match batch shape {batch_shape}"
-                )
+    batch_shape = probe.index.shape
+    if filled is not None:
+        filled = jnp.asarray(filled, dtype=jnp.bool_)
+        if filled.shape not in ((), batch_shape):
+            raise ValueError(
+                f"filled shape {filled.shape} does not match batch shape {batch_shape}"
+            )
+    if batch_shape[0] == 0:
         return _empty_lookup_result(batch_shape)
 
     bucket_size_u32 = SIZE_DTYPE(table.bucket_size)
@@ -372,166 +357,52 @@ def _lookup_parallel_from_probe(
     if filled is None:
         return _process_batch(None)
 
-    filled_arr = jnp.asarray(filled, dtype=jnp.bool_)
-    if filled_arr.ndim == 0:
+    if filled.ndim == 0:
         return jax.lax.cond(
-            filled_arr,
-            lambda: _process_batch(None),
-            lambda: _empty_lookup_result(batch_shape),
+            filled, lambda: _process_batch(None), lambda: _empty_lookup_result(batch_shape)
         )
-    if filled_arr.ndim != 1 or filled_arr.shape != batch_shape:
-        raise ValueError(
-            f"filled shape {filled_arr.shape} does not match batch shape {batch_shape}"
-        )
-    return _process_batch(filled_arr)
-
-
-@partial(jax.jit, static_argnames=("assume_unique",))
-def _hashtable_lookup_parallel_all_jit(
-    table: Any,
-    inputs: Xtructurable,
-    probe: HashTableProbe | None = None,
-    assume_unique: bool = False,
-) -> tuple[HashIdx, jax.Array]:
-    local_probe = _resolve_probe(table, inputs, probe)
-    return _lookup_parallel_from_probe(
-        table,
-        inputs,
-        local_probe,
-        None,
-        assume_unique=assume_unique,
-    )
+    return _process_batch(filled)
 
 
 @partial(jax.jit, static_argnames=("assume_unique",))
 def _hashtable_lookup_parallel_jit(
-    table: Any,
-    inputs: Xtructurable,
-    filled: chex.Array,
-    probe: HashTableProbe | None = None,
-    assume_unique: bool = False,
+    table: HashTable,
+    inputs: Any,
+    filled: chex.Array | None,
+    probe: HashTableProbe | None,
+    assume_unique: bool,
 ) -> tuple[HashIdx, jax.Array]:
-    local_probe = _resolve_probe(table, inputs, probe)
     return _lookup_parallel_from_probe(
-        table,
-        inputs,
-        local_probe,
-        filled,
-        assume_unique=assume_unique,
+        table, inputs, _resolve_probe(table, inputs, probe), filled, assume_unique=assume_unique
     )
 
 
-def _lookup_parallel_dispatch(
-    table: Any,
-    inputs: Xtructurable,
-    filled: chex.Array | bool | None = True,
-    probe: HashTableProbe | None = None,
-    *,
-    assume_unique: bool = False,
-) -> tuple[HashIdx, jax.Array]:
-    """Route Python-bool/None ``filled`` to a JIT with no scalar mask operand."""
-    if filled is None or isinstance(filled, bool):
-        if filled is None or filled:
-            return _hashtable_lookup_parallel_all_jit(
-                table,
-                inputs,
-                probe,
-                assume_unique=assume_unique,
-            )
-        batch_shape, _ = _validate_batch_and_probe(inputs, probe)
-        return _empty_lookup_result(batch_shape)
-    return _hashtable_lookup_parallel_jit(
-        table,
-        inputs,
-        filled,
-        probe,
-        assume_unique=assume_unique,
-    )
-
-
-@partial(jax.jit, static_argnames=("assume_unique",))
-def _hashtable_lookup_parallel_with_probe_all_jit(
-    table: Any,
-    inputs: Xtructurable,
-    probe: HashTableProbe | None = None,
-    assume_unique: bool = False,
-) -> tuple[HashIdx, jax.Array, HashTableProbe]:
-    local_probe = _resolve_probe(table, inputs, probe)
-    idx, found = _lookup_parallel_from_probe(
-        table,
-        inputs,
-        local_probe,
-        None,
-        assume_unique=assume_unique,
-    )
-    return idx, found, local_probe
-
-
-@jax.jit
-def _hashtable_lookup_parallel_with_probe_none_jit(
-    table: Any,
-    inputs: Xtructurable,
-    probe: HashTableProbe | None = None,
-) -> tuple[HashIdx, jax.Array, HashTableProbe]:
-    local_probe = _resolve_probe(table, inputs, probe)
-    idx, found = _empty_lookup_result(inputs.shape)
-    return idx, found, local_probe
-
-
-@partial(jax.jit, static_argnames=("assume_unique",))
+@partial(jax.jit, static_argnames=("assume_unique", "disabled"))
 def _hashtable_lookup_parallel_with_probe_jit(
-    table: Any,
-    inputs: Xtructurable,
-    filled: chex.Array,
-    probe: HashTableProbe | None = None,
-    assume_unique: bool = False,
+    table: HashTable,
+    inputs: Any,
+    filled: chex.Array | None,
+    probe: HashTableProbe | None,
+    assume_unique: bool,
+    disabled: bool,
 ) -> tuple[HashIdx, jax.Array, HashTableProbe]:
     local_probe = _resolve_probe(table, inputs, probe)
-    idx, found = _lookup_parallel_from_probe(
-        table,
-        inputs,
-        local_probe,
-        filled,
-        assume_unique=assume_unique,
-    )
+    if disabled:
+        idx, found = _empty_lookup_result(local_probe.index.shape)
+    else:
+        idx, found = _lookup_parallel_from_probe(
+            table, inputs, local_probe, filled, assume_unique=assume_unique
+        )
     return idx, found, local_probe
 
 
-def _lookup_parallel_with_probe_dispatch(
-    table: Any,
-    inputs: Xtructurable,
-    filled: chex.Array | bool | None = True,
-    probe: HashTableProbe | None = None,
-    *,
-    assume_unique: bool = False,
-) -> tuple[HashIdx, jax.Array, HashTableProbe]:
-    """Route Python-bool/None ``filled`` to a JIT with no scalar mask operand."""
-    if filled is None or isinstance(filled, bool):
-        if filled is None or filled:
-            return _hashtable_lookup_parallel_with_probe_all_jit(
-                table,
-                inputs,
-                probe,
-                assume_unique=assume_unique,
-            )
-        _validate_batch_and_probe(inputs, probe)
-        return _hashtable_lookup_parallel_with_probe_none_jit(table, inputs, probe)
-    return _hashtable_lookup_parallel_with_probe_jit(
-        table,
-        inputs,
-        filled,
-        probe,
-        assume_unique=assume_unique,
-    )
+@jax.jit
+def _hashtable_getitem_jit(table: HashTable, idx: HashIdx) -> Any:
+    return tree_index(table.table, idx.index)
 
 
 @jax.jit
-def _hashtable_getitem_jit(table: Any, idx: HashIdx) -> Xtructurable:
-    return table.table[idx.index]
-
-
-@jax.jit
-def _read_slot_block(table: Any, slots: jax.Array) -> tuple[Xtructurable, ...]:
+def _read_slot_block(table: HashTable, slots: jax.Array) -> tuple[Any, ...]:
     # Return scalar device values directly. Slicing a gathered batch on the
     # host would submit a separate operation for every output again.
-    return tuple(table.table[slot] for slot in slots)
+    return tuple(tree_index(table.table, slot) for slot in slots)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
+from typing import Any
 
 import chex
 import jax
@@ -12,18 +13,22 @@ import numpy as np
 
 from ..core.dataclass import base_dataclass
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.protocol import Xtructurable
+from ..core.hash import validate_hash_dtype
+from ..core.layout import get_type_layout
+from ..core.pytree_ops import ArraySpec, ItemSpec, parse_item_spec
+from .hash_utils import _check_probe_matches_inputs
 from .insert import (
     _hashtable_insert_jit,
     _hashtable_parallel_insert_jit,
     _parallel_insert_resolved_jit,
 )
 from .lookup import (
+    _empty_lookup_result,
     _hashtable_getitem_jit,
     _hashtable_lookup_bucket_jit,
     _hashtable_lookup_jit,
-    _lookup_parallel_dispatch,
-    _lookup_parallel_with_probe_dispatch,
+    _hashtable_lookup_parallel_jit,
+    _hashtable_lookup_parallel_with_probe_jit,
     _read_slot_block,
     _resolve_parallel_jit,
 )
@@ -32,15 +37,26 @@ from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 @partial(jax.jit, static_argnums=(0, 1, 2, 3, 4, 5))
 def _hashtable_build_jit(
-    dataclass: type[Xtructurable],
+    key_spec: ItemSpec,
     seed: int,
     capacity: int,
-    bucket_size: int = 2,
-    hash_size_multiplier: int = 2,
-    max_probes: int | None = None,
+    bucket_size: int,
+    hash_size_multiplier: int,
+    max_probes: int | None,
 ) -> "HashTable":
     if not (1 <= bucket_size <= 255):
         raise ValueError(f"bucket_size must be in [1, 255], got {bucket_size}")
+    dtypes = []
+    for spec in key_spec.leaves:
+        if isinstance(spec, ArraySpec):
+            dtypes.append(spec.dtype)
+        else:
+            dtypes.extend(jnp.dtype(leaf.declared_dtype) for leaf in get_type_layout(spec).leaves)
+    if not dtypes:
+        raise ValueError("HashTable.build requires at least one array leaf.")
+    for dtype in dtypes:
+        validate_hash_dtype(dtype)
+
     _target_cap = int(hash_size_multiplier * capacity / bucket_size)
     if _target_cap <= 1:
         _capacity = 1
@@ -51,25 +67,35 @@ def _hashtable_build_jit(
     if max_probes is None:
         max_probes = _capacity * bucket_size
 
-    table = dataclass.default(((_capacity + 1) * bucket_size,))
+    shape = ((_capacity + 1) * bucket_size,)
     bucket_fill_levels = jnp.zeros((_capacity + 1,), dtype=SIZE_DTYPE)
-    fingerprints = jnp.zeros(((_capacity + 1) * bucket_size,), dtype=jnp.uint32)
+    fingerprints = jnp.zeros(shape, dtype=jnp.uint32)
     return HashTable(
         seed=seed,
         capacity=capacity,
         _capacity=_capacity,
         bucket_size=bucket_size,
         size=size,
-        table=table,
+        table=key_spec.allocate(shape),
         bucket_fill_levels=bucket_fill_levels,
         fingerprints=fingerprints,
         max_probes=int(max_probes),
+        key_spec=key_spec,
+        _requires_x64=any(dtype.itemsize == 8 for dtype in dtypes),
     )
 
 
 @base_dataclass(
     frozen=True,
-    static_fields=("seed", "capacity", "_capacity", "bucket_size", "max_probes"),
+    static_fields=(
+        "seed",
+        "capacity",
+        "_capacity",
+        "bucket_size",
+        "max_probes",
+        "key_spec",
+        "_requires_x64",
+    ),
 )
 class HashTable:
     """
@@ -83,36 +109,57 @@ class HashTable:
     _capacity: int
     bucket_size: int
     size: jax.Array
-    table: Xtructurable
-    bucket_fill_levels: chex.Array
-    fingerprints: chex.Array
+    table: Any
+    bucket_fill_levels: jax.Array
+    fingerprints: jax.Array
     max_probes: int
+    key_spec: ItemSpec
+    _requires_x64: bool
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Flat slot geometry, including the padding bucket, independent of key shape."""
+        return self.fingerprints.shape[-1:]
 
     @staticmethod
     def build(
-        dataclass: type[Xtructurable],
+        dataclass: Any,
         seed: int,
         capacity: int,
         bucket_size: int = 8,
         hash_size_multiplier: int = 2,
         max_probes: int | None = None,
     ) -> "HashTable":
-        """
-        Initialize a new hash table backed by JAX-friendly storage.
-        """
+        """Build a table for an Xtructurable class, ShapeDtypeStruct, or PyTree of both."""
+        key_spec = parse_item_spec(dataclass, op_name="HashTable.build")
         return _hashtable_build_jit(
-            dataclass, seed, capacity, bucket_size, hash_size_multiplier, max_probes
+            key_spec, seed, capacity, bucket_size, hash_size_multiplier, max_probes
         )
 
-    def lookup_bucket(self, input: Xtructurable) -> tuple[BucketIdx, jax.Array, jax.Array]:
+    def _check_keys(
+        self, keys: Any, *, batched: bool, probe: HashTableProbe | None = None
+    ) -> tuple[int, ...]:
+        if self._requires_x64 and not jax.config.x64_enabled:
+            raise TypeError("HashTable with 64-bit keys requires JAX x64 mode during use.")
+        shape = self.key_spec.batch_shape_for(keys, op_name="HashTable")
+        if len(shape) != int(batched):
+            expected = "a 1D batch" if batched else "a single item"
+            raise ValueError(f"HashTable expects {expected}, got batch shape {shape}")
+        if probe is not None:
+            _check_probe_matches_inputs(probe, shape)
+        return shape
+
+    def lookup_bucket(self, input: Any) -> tuple[BucketIdx, jax.Array, jax.Array]:
+        self._check_keys(input, batched=False)
         return _hashtable_lookup_bucket_jit(self, input)
 
-    def lookup(self, input: Xtructurable) -> tuple[HashIdx, jax.Array]:
+    def lookup(self, input: Any) -> tuple[HashIdx, jax.Array]:
+        self._check_keys(input, batched=False)
         return _hashtable_lookup_jit(self, input)
 
     def lookup_parallel(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = True,
         probe: HashTableProbe | None = None,
         *,
@@ -128,17 +175,16 @@ class HashTable:
         Set ``assume_unique=True`` only when active entries in ``inputs`` are
         already unique to skip redundant intra-batch deduplication.
         """
-        return _lookup_parallel_dispatch(
-            self,
-            inputs,
-            filled,
-            probe,
-            assume_unique=assume_unique,
+        shape = self._check_keys(inputs, batched=True, probe=probe)
+        if filled is False:
+            return _empty_lookup_result(shape)
+        return _hashtable_lookup_parallel_jit(
+            self, inputs, None if filled is True else filled, probe, assume_unique
         )
 
     def lookup_parallel_with_probe(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = True,
         probe: HashTableProbe | None = None,
         *,
@@ -151,26 +197,34 @@ class HashTable:
         pass it back to :meth:`parallel_insert` (``probe=...``) to skip the second,
         redundant hash pass. Table behaviour is identical to :meth:`lookup_parallel`.
         """
-        return _lookup_parallel_with_probe_dispatch(
+        self._check_keys(inputs, batched=True, probe=probe)
+        return _hashtable_lookup_parallel_with_probe_jit(
             self,
             inputs,
-            filled,
+            None if isinstance(filled, bool) else filled,
             probe,
-            assume_unique=assume_unique,
+            assume_unique,
+            disabled=filled is False,
         )
 
+    def _check_resolved_batch(self, inputs: Any, filled: jax.Array) -> None:
+        shape = self._check_keys(inputs, batched=True)
+        if filled.shape != shape or filled.dtype != jnp.bool_:
+            raise ValueError("filled must be a boolean vector aligned with inputs")
+
     def resolve_parallel(
-        self, inputs: Xtructurable, filled: jax.Array
+        self, inputs: Any, filled: jax.Array
     ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
         """Look up active rows and retain the resolved slots for a later insertion.
 
         Both inputs and their boolean mask have one batch axis. The first two
         results match lookup_parallel(..., assume_unique=True).
         """
+        self._check_resolved_batch(inputs, filled)
         return _resolve_parallel_jit(self, inputs, filled)
 
     def parallel_insert_resolved(
-        self, inputs: Xtructurable, slots: ResolvedHashSlots, filled: jax.Array
+        self, inputs: Any, slots: ResolvedHashSlots, filled: jax.Array
     ) -> tuple["HashTable", jax.Array, jax.Array, HashIdx]:
         """Insert unique selected rows using slots from resolve_parallel on this snapshot.
 
@@ -179,20 +233,24 @@ class HashTable:
         Every selected row must have been active when resolved. The result
         follows parallel_insert(..., assume_unique=True), including masked lanes.
         """
+        self._check_resolved_batch(inputs, filled)
+        if any(leaf.shape != filled.shape for leaf in jax.tree.leaves(slots)):
+            raise ValueError("resolved slots must be row-aligned with inputs")
         return _parallel_insert_resolved_jit(self, inputs, slots, filled)
 
-    def insert(self, input: Xtructurable) -> tuple["HashTable", jax.Array, HashIdx]:
+    def insert(self, input: Any) -> tuple["HashTable", jax.Array, HashIdx]:
+        self._check_keys(input, batched=False)
         return _hashtable_insert_jit(self, input)
 
     def parallel_insert(
         self,
-        inputs: Xtructurable,
+        inputs: Any,
         filled: chex.Array | bool | None = None,
         unique_key: chex.Array | None = None,
         probe: HashTableProbe | None = None,
         *,
         assume_unique: bool = False,
-    ):
+    ) -> tuple["HashTable", jax.Array, jax.Array, HashIdx]:
         """Insert a batch of states in parallel.
 
         When ``probe`` is supplied it must be the :class:`HashTableProbe` returned
@@ -203,19 +261,26 @@ class HashTable:
         Set ``assume_unique=True`` only when every row selected by ``filled`` is
         already unique. This skips the otherwise redundant intra-batch deduplication.
         """
+        shape = self._check_keys(inputs, batched=True, probe=probe)
+        if (
+            unique_key is not None
+            and jax.dtypes.canonicalize_dtype(unique_key.dtype) != unique_key.dtype
+        ):
+            raise TypeError("64-bit unique_key priorities require JAX x64 mode.")
         return _hashtable_parallel_insert_jit(
             self,
             inputs,
+            shape,
             filled,
             unique_key,
             probe,
             assume_unique,
         )
 
-    def __getitem__(self, idx: HashIdx) -> Xtructurable:
+    def __getitem__(self, idx: HashIdx) -> Any:
         return _hashtable_getitem_jit(self, idx)
 
-    def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Xtructurable, ...]:
+    def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Any, ...]:
         """Read host slot IDs in order, returning individual device values.
 
         Use this for a variable-length host sequence of known uint32 slots.

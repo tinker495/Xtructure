@@ -7,6 +7,12 @@ Explain non-obvious invariants in comments. Keep experiment records in local `ru
 
 Look beyond the edited lines for duplicated ownership, shotgun surgery, delegation-only wrappers and eroded stage boundaries. Prefer deep modules with narrow interfaces. Flag single-implementation interfaces, unused configuration and replacements for standard-library functionality when deletion would simplify the design. Test observable behavior and boundary validation rather than echoing tunable configuration defaults (`Config().field == default`); flag default-mirror assertions as redundant coupling. Present findings in severity order with evidence and consequences. Review new commits before sign-off. Treat private or unsanctioned cross-package imports as boundary violations. CI handles formatting and linting. Test changes require the authorization specified in [AGENTS.md](AGENTS.md).
 
+Expose a data structure's own storage or addressing geometry as `.shape` (`tuple[int, ...]`) and its live element count as `.size`. Avoid prefixed aliases such as `slot_shape`, `batch_shape`, or `table_shape` for the container's own shape.
+
+## GPU workload validation
+
+For GPU workload validation of HashTable, BGPQ (heap), Stack, and Queue, start at 1,024 input items per batched operation. Report the actual batch size and active count after masking separately from storage capacity. Use 1,024, 4,096, and 16,384 items for the standard sweep. Single-item API checks, empty inputs, and short tails exercise correctness only. They cannot establish workload performance or justify a small-batch fast path. This convention sets the validation scale and leaves the public API's valid inputs unchanged.
+
 ## Cross-repository ownership
 
 Trace each changed boundary operation from its caller to the documented public API, including helpers assembled entirely from public calls. Ask which repository must change if the provider changes its representation while preserving the public contract. A caller that must change with the representation has taken ownership of a provider invariant.

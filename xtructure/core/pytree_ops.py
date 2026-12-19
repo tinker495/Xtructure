@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from xtructure.core.layout import get_type_layout
 from xtructure.core.protocol import Xtructurable
 from xtructure.core.structuredtype import StructuredType
 
@@ -208,6 +209,40 @@ class ItemSpec:
             else:
                 allocated.append(leaf.default(batch_shape))
         return jax.tree_util.tree_unflatten(self.treedef, allocated)
+
+    def batch_shape_for(self, data: Any, *, op_name: str) -> tuple[int, ...]:
+        """Validate leaf dtypes and shapes before JIT can narrow host arrays."""
+        leaves, treedef = jax.tree.flatten(data, is_leaf=is_payload_leaf)
+        if treedef != self.treedef:
+            raise TypeError(f"{op_name} expected structure {self.treedef}, got {treedef}.")
+        batch_shape = None
+        for leaf, spec in zip(leaves, self.leaves, strict=True):
+            if isinstance(spec, ArraySpec):
+                if type(leaf) in (bool, int, float):
+                    leaf = jnp.asarray(leaf)
+                if not isinstance(leaf, (jax.Array, np.ndarray, np.generic)):
+                    raise TypeError(f"{op_name} expected an array, got {type(leaf).__name__}.")
+                if leaf.dtype != spec.dtype:
+                    raise TypeError(f"{op_name} expected dtype {spec.dtype}, got {leaf.dtype}.")
+                split = leaf.ndim - len(spec.shape)
+                if split < 0 or leaf.shape[split:] != spec.shape:
+                    raise ValueError(
+                        f"{op_name} expected trailing item shape {spec.shape}, got {leaf.shape}."
+                    )
+                leading = leaf.shape[:split]
+            else:
+                if not isinstance(leaf, spec):
+                    raise TypeError(
+                        f"{op_name} expected {spec.__name__}, got {type(leaf).__name__}."
+                    )
+                if not get_type_layout(spec).leaves:
+                    continue
+                leading = leaf.shape
+            if batch_shape is not None and leading != batch_shape:
+                raise ValueError(f"{op_name} mismatched batch shapes {batch_shape} and {leading}.")
+            batch_shape = leading
+        assert batch_shape is not None
+        return batch_shape
 
 
 def _has_empty_container(node: Any) -> bool:

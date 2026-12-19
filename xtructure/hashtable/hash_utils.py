@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 
 from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.hash import hash_fast_uint32ed, hash_fast_uint32ed_batched
-from ..core.protocol import Xtructurable
+from ..core.hash import (
+    batched_tree_to_uint32_rows,
+    canonical_float_bits,
+    hash_fast_uint32ed,
+    hash_fast_uint32ed_batched,
+    tree_to_uint32,
+)
 from .constants import (
     DOUBLE_HASH_SECONDARY_DELTA,
     FINGERPRINT_MIX_CONSTANT_A,
@@ -51,10 +58,15 @@ def _unique_mask_from_group_ids(
     indices = jnp.arange(batch_len, dtype=jnp.int32)
 
     if unique_key is not None:
-        masked_key = jnp.where(filled, unique_key, jnp.inf)
-        min_keys = (
-            jnp.full((batch_len,), jnp.inf, dtype=masked_key.dtype).at[inverse].min(masked_key)
+        costs = jnp.asarray(unique_key)
+        # An infinity sentinel rounds large integer costs to the same float.
+        upper = (
+            jnp.asarray(jnp.iinfo(costs.dtype).max, dtype=costs.dtype)
+            if jnp.issubdtype(costs.dtype, jnp.integer)
+            else jnp.inf
         )
+        masked_key = jnp.where(filled, costs, upper)
+        min_keys = jnp.full_like(masked_key, upper).at[inverse].min(masked_key)
         candidate_indices = jnp.where(
             jnp.logical_and(filled, masked_key == min_keys[inverse]), indices, batch_len
         )
@@ -82,7 +94,7 @@ def _short_row_fp16_representatives(
     indices = jnp.arange(batch_len, dtype=jnp.int32)
     # One unsigned minimum elects both the lowest cost and the earliest row.
     # Ascending IEEE order complements negative bits and flips positive sign bits.
-    bits = jax.lax.bitcast_convert_type(jnp.where(costs == 0, jnp.float16(0), costs), jnp.uint16)
+    bits = canonical_float_bits(costs)
     sign = jnp.uint16(0x8000)
     rank = bits ^ jnp.where((bits & sign) != 0, jnp.uint16(0xFFFF), sign)
     candidate = (rank.astype(jnp.uint32) << jnp.uint32(16)) | indices.astype(jnp.uint32)
@@ -100,6 +112,8 @@ def _short_row_fp16_representatives(
 def _unique_groups_exact(uint32eds: jax.Array, filled: jax.Array) -> jax.Array:
     """Exact row grouping via full-row unique (multi-column lexsort)."""
     batch_len = filled.shape[0]
+    if uint32eds.shape[1] == 0:
+        return jnp.zeros((batch_len,), dtype=jnp.int32)
     sentinel_row = jnp.full_like(uint32eds, jnp.uint32(0xFFFFFFFF))
     safe_uint32eds = jnp.where(filled[:, None], uint32eds, sentinel_row)
     fill_row = jnp.full((uint32eds.shape[1],), jnp.uint32(0xFFFFFFFF))
@@ -219,12 +233,13 @@ def _normalize_probe_step(step: jax.Array, modulus: int) -> jax.Array:
 
 
 def get_new_idx_byterized(
-    input: Xtructurable,
+    input: Any,
     modulus: int,
     seed: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Hash a Xtructurable and return index, step, byte representation, and fingerprint."""
-    hash_value, uint32ed = input.hash_with_uint32ed(seed)
+    """Hash one key, padding each array leaf to whole uint32 lanes."""
+    uint32ed = tree_to_uint32(input)
+    hash_value = hash_fast_uint32ed(uint32ed, seed)
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
     secondary_hash = hash_fast_uint32ed(uint32ed, secondary_seed)
@@ -236,22 +251,13 @@ def get_new_idx_byterized(
 
 
 def get_new_idx_byterized_batched(
-    inputs: Xtructurable,
+    inputs: Any,
     modulus: int,
     seed: int,
 ) -> HashTableProbe:
-    """Batched twin of :func:`get_new_idx_byterized`.
-
-    Consumes the **Instance Layout-aware** ``.hash_with_uint32ed`` BATCHED
-    surface (returns ``((n,), (n, lanes))``) and the row-wise hash reducer to
-    avoid the per-row ``jax.vmap(get_new_idx_byterized, in_axes=(0, None, None))``
-    wrapper that BATCHED parallel insert / lookup paths previously needed.
-
-    Returns a :class:`HashTableProbe` bundling ``(index, step, uint32ed,
-    fingerprint)`` so parallel lookup and parallel insert can consume one shared
-    hash pass. This is the single canonical producer of that probe.
-    """
-    hash_value, uint32ed = inputs.hash_with_uint32ed(seed)  # ((n,), (n, lanes))
+    """Encode a validated 1D batch once for both parallel lookup and insertion."""
+    uint32ed = batched_tree_to_uint32_rows(inputs)
+    hash_value = hash_fast_uint32ed_batched(uint32ed, seed)
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
     secondary_hash = hash_fast_uint32ed_batched(uint32ed, secondary_seed)  # (n,)
@@ -262,15 +268,8 @@ def get_new_idx_byterized_batched(
     return HashTableProbe(index=idx, step=step, uint32ed=uint32ed, fingerprint=fingerprint)
 
 
-def _check_probe_matches_inputs(probe: HashTableProbe, inputs: Xtructurable) -> None:
-    """Fail fast when a supplied probe does not match the input batch.
-
-    The probe must be exactly what :func:`get_new_idx_byterized_batched` would
-    have produced for ``inputs``; a mismatch means the caller threaded intermediates
-    from a different batch or table, which would silently corrupt results. Reject
-    it at trace time rather than recomputing behind the caller's back.
-    """
-    batch_shape = inputs.shape
+def _check_probe_matches_inputs(probe: HashTableProbe, batch_shape: tuple[int, ...]) -> None:
+    """Reject misaligned probe arrays before tracing a lookup or insertion."""
     checks = (
         ("index", probe.index, batch_shape, SIZE_DTYPE),
         ("step", probe.step, batch_shape, SIZE_DTYPE),

@@ -1,124 +1,107 @@
-# `HashTable` Usage
+# HashTable
 
-A bucketed double hash table optimized for JAX.
+`HashTable.build(dataclass, seed, capacity, bucket_size=8, hash_size_multiplier=2, max_probes=None)`
+accepts an `Xtructurable` class, a `jax.ShapeDtypeStruct` for one array key,
+or a non-empty PyTree combining both. A specification describes **one key**.
+For parallel operations add one leading batch axis of the same length to every leaf.
+Match the structure, dtypes and per-item shapes on every call. A key needs
+at least one array leaf. Keep JAX x64 mode enabled while building and using
+a table with 64-bit keys.
 
-Define data classes by inheriting from `Xtructurable`.
+## Keys and slots
 
 ```python
+from typing import Annotated
+
 import jax
 import jax.numpy as jnp
-from xtructure import HashTable, FieldDescriptor, Xtructurable
+
+from xtructure import FieldDescriptor, HashTable, Xtructurable
 
 
-# Define a data structure (as an example from core_concepts.md)
-class MyDataValue(Xtructurable):
-    id: FieldDescriptor.scalar(dtype=jnp.uint32)
-    position: FieldDescriptor.tensor(dtype=jnp.float32, shape=(3,))
-    flags: FieldDescriptor.tensor(dtype=jnp.bool_, shape=(4,))
+class Level(Xtructurable):
+    value: Annotated[jax.Array, FieldDescriptor.scalar(dtype=jnp.uint8)]
 
 
-# 1. Build the HashTable
-#    HashTable.build(dataclass, seed, capacity)
-table_capacity = 1000
-hash_table = HashTable.build(MyDataValue, 123, table_capacity)
-# Note: MyDataValue (the class itself) is passed, not an instance, for build.
+n = 1024
+point = jax.ShapeDtypeStruct((2,), jnp.int32)
+by_level = HashTable.build(Level, seed=7, capacity=n)
+by_point = HashTable.build(point, seed=7, capacity=n)
+table = HashTable.build({"level": Level, "point": point}, seed=7, capacity=n)
 
-# 3. Prepare data to insert
-#    Let's create some random data.
-num_items_to_insert = 100
-key = jax.random.PRNGKey(0)
-sample_data = MyDataValue.random(shape=(num_items_to_insert,), key=key)
+states = {
+    "level": Level(value=jnp.zeros(n, dtype=jnp.uint8)),
+    "point": jnp.arange(2 * n, dtype=jnp.int32).reshape(n, 2),
+}
+_, found, probe = table.lookup_parallel_with_probe(states)
+table, inserted, present, idx = table.parallel_insert(states, probe=probe)
+print(table.shape, int(table.size))  # (2056,) 1024
+print(int(inserted.sum()))  # 1024
+print(table[idx]["point"].shape)  # (1024, 2)
 
-# 4. Insert data
-#    HashTable.parallel_insert(table, samples, filled_mask)
-#    'filled_mask' indicates which items in 'sample_data' are valid.
-filled_mask = jnp.ones(num_items_to_insert, dtype=jnp.bool_)
-hash_table, inserted_mask, unique_mask, idxs = HashTable.parallel_insert(
-    hash_table, sample_data, filled_mask
-)
-
-print(f"HashTable: Inserted {jnp.sum(inserted_mask)} items.")
-print(f"HashTable: Unique input items present: {jnp.sum(unique_mask)}")
-print(f"HashTable size: {hash_table.size}")
-
-# inserted_mask: boolean array, true if the item at the corresponding input index was successfully inserted.
-# unique_mask: active representatives found in the table or successfully inserted.
-# idxs: HashIdx object containing indices in the hash table where items were stored.
-
-# 5. Lookup data
-#    HashTable.lookup(table, item_to_lookup)
-item_to_check = sample_data[0]  # Let's check the first item we inserted
-idx, found = HashTable.lookup(hash_table, item_to_check)
-
+key = jax.tree.map(lambda leaf: leaf[0], states)
+slot, found = table.lookup(key)
 if found:
-    retrieved_item = hash_table[idx]  # Access using public __getitem__ with HashIdx
-    print(f"HashTable: Item found at index {idx.index}.")
-    # You can then compare retrieved_item with item_to_check
-else:
-    print("HashTable: Item not found.")
-
-# 6. Parallel lookup (for multiple items)
-#    HashTable.lookup_parallel(table, items_to_lookup)
-items_to_lookup = sample_data[:5]  # Look up first 5 items
-idxs, founds = HashTable.lookup_parallel(hash_table, items_to_lookup)
-print(f"HashTable: Found {jnp.sum(founds)} out of {len(items_to_lookup)} items in parallel lookup.")
-
-# 7. Single item insertion
-#    HashTable.insert(table, item_to_insert)
-single_item = MyDataValue.default()
-single_item = single_item.replace(
-    id=jnp.array(999),
-    position=jnp.array([1.0, 2.0, 3.0]),
-    flags=jnp.array([True, False, True, False]),
-)
-hash_table, was_inserted, idx = HashTable.insert(hash_table, single_item)
-print(f"HashTable: Single item inserted? {was_inserted}")
+    print(table[slot]["point"].tolist())  # [0, 1]
+table, inserted_again, _ = table.insert(key)
+print(bool(inserted_again))  # False
 ```
 
-## Key `HashTable` Details
+- `capacity` is the requested number of keys. The table rounds the target
+  bucket count up to a power of two and uses double hashing to probe full buckets.
+  The default `bucket_size` is 8 and the allowed range is 1 through 255.
+- `table.shape` is the flat slot geometry `((bucket_count + 1) * bucket_size,)`,
+  including the padding bucket. It stays fixed as entries are inserted and
+  excludes all key dimensions. Use it to allocate arrays indexed by slot.
+- `table.size` counts live keys. Insertion returns a new table.
+  Read a single key or a device batch with `table[idx]` using a `HashIdx`.
+  For a host sequence of known slot IDs, `table.read_slots(ids)` returns a
+  tuple of keys in the requested order, preserving repeated slots.
 
-*   **Bucketed Double Hashing**: Uses `bucket_size` (an internal constant, typically small e.g. 2-4) slots per bucket to resolve collisions. If a bucket is full, double hashing determines the next bucket to probe.
-*   **Static config fields**: `HashTable` is a `@base_dataclass` with `static_fields` including `bucket_size` and `max_probes`, so internal JIT code can use `table.bucket_size` / `table.max_probes` directly (no need to pass them through every call). Keep them as Python `int` values (hashable), not JAX arrays.
-*   **`HashTable.build(dataclass, seed, capacity, bucket_size=2)`**:
-    *   `dataclass`: The *class* of your custom data structure (e.g., `MyDataValue`). An instance of this class (e.g., `MyDataValue.default()`) is used internally to define the table structure.
-    *   `seed`: Integer seed for hashing.
-    *   `capacity`: Desired user capacity. The internal capacity (`_capacity`) will be larger to accommodate collisions (specifically, `int(HASH_SIZE_MULTIPLIER * capacity / bucket_size)`).
-    *   `bucket_size`: Number of slots per bucket.
-*   **`HashTable.parallel_insert(table, inputs, filled_mask=None)`**:
-    *   `inputs`: A PyTree (or batch of PyTrees) of items to insert.
-    *   `filled_mask`: A boolean JAX array indicating which entries in `inputs` are valid. If `None`, all inputs are considered valid.
-    *   Returns a tuple of:
-        *   `updated_table`: The updated HashTable instance
-        *   `inserted_mask`: Active representatives successfully inserted by this call.
-        *   `unique_mask`: Active representatives found in the table or successfully inserted. Capacity or probe exhaustion clears both masks for an unplaced row.
-        *   `idxs`: Slot indices for the present representatives, also mapped to their duplicates. A failed placement has no valid slot.
-*   **`HashTable.lookup(table, item_to_lookup)`**:
-    *   Returns `idx` (a `HashIdx` object with `.index`) and `found` (boolean).
-    *   If `found` is true, the item can be retrieved from `table.table[idx.index]`.
-*   **`HashTable.lookup_parallel(table, inputs, filled=True, probe=None, *, assume_unique=False)`**:
-    *   Deduplicates active duplicates in `inputs` within the same uint32 hash pass by default (`assume_unique=False`), probes the table at most once per distinct state, and restores the representative `(idxs, founds)` result to every active duplicate row.
-    *   Set `assume_unique=True` when active entries in `inputs` have already been deduplicated upstream (e.g. via `xnp.unique_mask`).
-    *   Returns `idxs` (a `HashIdx` object with `.index` for each item) and `founds` (boolean array indicating which items were found).
-*   **`HashTable.lookup_parallel_with_probe(table, inputs, filled=True, probe=None, *, assume_unique=False)`**:
-    *   Identical to `lookup_parallel`, and additionally returns `probe` (`HashTableProbe`) as `(idxs, founds, probe)` so a subsequent `parallel_insert` on the same batch can reuse the hash pass.
-*   **`HashTable.insert(table, item_to_insert)`**:
-    *   Inserts a single item into the hash table.
-    *   `item_to_insert`: The item to insert.
-    *   Returns a tuple of:
-        *   `updated_table`: The updated HashTable instance
-        *   `was_inserted`: Boolean indicating if the item was actually inserted (not already present)
-        *   `idx`: A `HashIdx` object with `.index` for where the item was stored
+## Parallel operations
+
+`lookup_parallel(inputs, filled=True)` returns indices and a boolean found
+mask. It probes each distinct active key once and restores the result to
+each active duplicate. `lookup_parallel_with_probe` also returns a probe
+that can be reused with the same table and input batch.
+
+`parallel_insert(inputs, filled=None, unique_key=None, probe=None)` returns
+the updated table, an inserted mask, a present mask, and slot indices.
+A boolean `filled` vector selects active rows. By default all rows are active.
+The lowest `unique_key` wins among duplicates, with ties going to the first
+active row. Integer priorities are compared in their original dtype. Enable
+JAX x64 before passing 64-bit priorities, even if the table keys are 32-bit.
+Without priorities, the first active row wins.
+
+Only representatives set the masks. The inserted mask marks new entries
+and the present mask also includes entries already in the table. Active
+duplicates receive their representative's index. Capacity or probe exhaustion
+leaves both masks false for an unplaced key and its index is invalid.
+Use `assume_unique=True` only when active keys are already unique.
 
 ### Reusing resolved slots
 
-For a lookup followed by insertion on the same table snapshot, retain the
-resolved slots to avoid a second probe walk. Choose a boolean vector of unique
-rows from those active at lookup. If you reorder or slice the states, apply the
-same operation to every leaf of the slots with `jax.tree.map`. Resolve again
-after modifying the table.
+`resolve_parallel` saves the probe walk as well as the hash pass.
+Select unique rows from those active at lookup, on the same immutable
+table snapshot. When slicing or permuting states, apply the same operation
+to all slot leaves with `jax.tree.map`. Resolve again after modifying the table.
 
 ```python
-# active selects unique rows; keep is a further application-level filter.
-idxs, found, slots = table.resolve_parallel(states, active)
-updated, inserted, present, idxs = table.parallel_insert_resolved(states, slots, active & keep)
+active = jnp.ones(n, dtype=jnp.bool_)
+_, found, slots = table.resolve_parallel(states, active)
+updated, inserted, present, idx = table.parallel_insert_resolved(states, slots, active)
+print(int(present.sum()))  # 1024
 ```
+
+## Floating-point keys
+
+The byte and `uint32ed` encodings map `-0.0` to `+0.0` by inspecting the
+unsigned bit pattern. This preserves subnormal bits even on hardware that
+flushes floating-point comparisons to zero.
+
+Lookup checks key equality after a fingerprint match. A key containing a
+NaN always misses because `NaN != NaN`, including immediately after insertion.
+For speed, `parallel_insert` groups rows by their encoded `uint32ed` bits
+within one batch. Equal NaN payloads in otherwise identical keys share one
+representative, and different payloads stay separate. A later call can insert
+the same NaN key again.

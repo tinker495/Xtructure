@@ -1,9 +1,11 @@
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from tests.testdata import HashValueAB, OddBytesValue47
 from xtructure import FieldDescriptor, HashIdx, HashTable, HashTableProbe, Xtructurable
+from xtructure import numpy as xnp
 from xtructure.core import hash as hash_adapter
 from xtructure.hashtable.hash_utils import (
     _compute_unique_mask_from_uint32eds,
@@ -539,3 +541,272 @@ def test_lookup_parallel_forced_fingerprint_multi_collision_slot_stepping():
     assert miss_full_slots.bucket.slot_index.dtype == jnp.uint8
     assert miss_full_idx.shape == (1,)
     assert not bool(miss_full_found[0])
+
+
+def test_hashtable_array_keys():
+    # Author: tinker495. Item dimensions belong to the key. A pair of coordinates
+    # must occupy one slot, and duplicate pairs must resolve to the same item.
+    arr_tbl = HashTable.build(jax.ShapeDtypeStruct((2,), jnp.int32), seed=11, capacity=64)
+    assert arr_tbl.shape == (136,)
+    arr_batch = jnp.array([[1, 2], [3, 4], [1, 2]], dtype=jnp.int32)
+    arr_tbl, ins_m, uniq_m, ins_idx = arr_tbl.parallel_insert(arr_batch)
+    assert jnp.array_equal(ins_m, jnp.array([True, True, False]))
+    assert jnp.array_equal(uniq_m, jnp.array([True, True, False]))
+    assert int(arr_tbl.size) == 2
+
+    lu_idx, lu_found = arr_tbl.lookup(jnp.array([3, 4], dtype=jnp.int32))
+    assert bool(lu_found)
+    assert jnp.array_equal(arr_tbl[lu_idx], jnp.array([3, 4], dtype=jnp.int32))
+    assert jnp.array_equal(arr_tbl[ins_idx[0]], jnp.array([1, 2], dtype=jnp.int32))
+    slots = arr_tbl.read_slots([int(ins_idx.index[0]), int(lu_idx.index)])
+    assert jnp.array_equal(slots[0], jnp.array([1, 2], dtype=jnp.int32))
+    assert jnp.array_equal(slots[1], jnp.array([3, 4], dtype=jnp.int32))
+
+
+def test_hashtable_mixed_pytree_probes_and_slots():
+    # Author: tinker495. Both kinds of leaf must survive scalar and bulk insertion,
+    # shared probes, resolved slot selection, and ordered host-side reads.
+    mixed_spec = {
+        "val": HashValueAB,
+        "coords": jax.ShapeDtypeStruct((2,), jnp.float32),
+    }
+    mix_tbl = HashTable.build(mixed_spec, seed=19, capacity=64)
+    assert mix_tbl.shape == (136,)
+    v_batch = HashValueAB.default((3,)).replace(
+        a=jnp.array([5, 6, 7], dtype=jnp.uint8),
+        b=jnp.zeros((3, 1, 2), dtype=jnp.uint32),
+    )
+    coords = jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=jnp.float32)
+    mix_batch = {"val": v_batch, "coords": coords}
+    mix_tbl, mix_ins, _, mix_idxs = mix_tbl.parallel_insert(
+        {
+            "val": v_batch[:2],
+            "coords": coords[:2],
+        }
+    )
+    assert jnp.all(mix_ins)
+
+    # Probe reuse across lookup_parallel_with_probe -> parallel_insert and resolve_parallel
+    single_third = {
+        "val": v_batch[2],
+        "coords": coords[2],
+    }
+    mix_tbl, did_ins, _ = mix_tbl.insert(single_third)
+    assert bool(did_ins)
+    p_idxs, p_founds, p_probe = mix_tbl.lookup_parallel_with_probe(mix_batch)
+    lp_idxs, lp_founds = mix_tbl.lookup_parallel(mix_batch)
+    assert jnp.all(p_founds) and jnp.all(lp_founds)
+    assert jnp.array_equal(p_idxs.index, lp_idxs.index)
+    assert jnp.array_equal(p_idxs.index[:2], mix_idxs.index)
+    _, ins_after, _, _ = mix_tbl.parallel_insert(mix_batch, probe=p_probe)
+    assert not bool(jnp.any(ins_after))
+
+    # Resolve a new key, then verify old slots are still addressable.
+    unseen_batch = {
+        "val": HashValueAB.default((1,)).replace(a=jnp.array([8], dtype=jnp.uint8)),
+        "coords": jnp.array([[7.0, 8.0]], dtype=jnp.float32),
+    }
+    res_idx, res_found, res_slots = mix_tbl.resolve_parallel(
+        unseen_batch, jnp.array([True], dtype=jnp.bool_)
+    )
+    assert not bool(res_found[0])
+    mix_tbl, res_ins, res_pres, res_out_idx = mix_tbl.parallel_insert_resolved(
+        unseen_batch, res_slots, jnp.array([True], dtype=jnp.bool_)
+    )
+    assert bool(res_ins[0]) and bool(res_pres[0])
+    assert int(res_out_idx.index[0]) == int(res_idx.index[0])
+
+    r_idx, r_found, r_slots = mix_tbl.resolve_parallel(mix_batch, jnp.ones((3,), dtype=jnp.bool_))
+    assert jnp.all(r_found)
+    assert len(r_slots.bucket.index) == 3
+    got_single = mix_tbl[r_idx[0]]
+    assert int(got_single["val"].a) == 5
+    assert jnp.allclose(got_single["coords"], jnp.array([1.0, 2.0], dtype=jnp.float32))
+    read_pair = mix_tbl.read_slots([int(r_idx.index[0]), int(r_idx.index[2])])
+    assert int(read_pair[1]["val"].a) == 7
+
+
+def test_hashtable_float_neg_zero_and_nan_lookup():
+    # Author: tinker495. Equal signed zeros must reach the same slot through
+    # both key representations. Ordinary floating-point lookup must miss NaN.
+    class FloatKey(Xtructurable):
+        x: FieldDescriptor.scalar(dtype=jnp.float32)
+
+    for flt_dtype in (jnp.float32, jnp.float16, jnp.bfloat16):
+        ftbl = HashTable.build(jax.ShapeDtypeStruct((), flt_dtype), seed=23, capacity=32)
+        neg_zero = jnp.asarray(-0.0, dtype=flt_dtype)
+        pos_zero = jnp.asarray(+0.0, dtype=flt_dtype)
+        nan_val = jnp.asarray(jnp.nan, dtype=flt_dtype)
+        ftbl, ins0, idx0 = ftbl.insert(neg_zero)
+        assert bool(ins0)
+        idx_pos, found_pos = ftbl.lookup(pos_zero)
+        assert bool(found_pos)
+        assert int(idx_pos.index) == int(idx0.index)
+        ftbl, ins_nan, _ = ftbl.insert(nan_val)
+        assert bool(ins_nan)
+        _, found_nan = ftbl.lookup(nan_val)
+        assert not bool(found_nan)
+
+    xtbl = HashTable.build(FloatKey, seed=29, capacity=32)
+    assert xtbl.shape == (72,)
+    xtbl, _, x_idx0 = xtbl.insert(FloatKey(x=jnp.float32(-0.0)))
+    x_pos, x_found = xtbl.lookup(FloatKey(x=jnp.float32(+0.0)))
+    assert bool(x_found)
+    assert int(x_pos.index) == int(x_idx0.index)
+    assert jnp.array_equal(hash_adapter.leaf_to_uint32(-0.0), hash_adapter.leaf_to_uint32(+0.0))
+
+
+def test_hashtable_rejects_mismatched_keys():
+    # Author: tinker495. Reinterpreting an item axis as a batch or silently casting
+    # the query would allow different hash inputs for lookup and insertion.
+    arr_tbl = HashTable.build(jax.ShapeDtypeStruct((2,), jnp.int32), seed=11, capacity=64)
+    with pytest.raises(ValueError, match="non-empty"):
+        HashTable.build({}, seed=1, capacity=16)
+    with pytest.raises(TypeError, match="dtype"):
+        arr_tbl.lookup(jnp.array([1, 2], dtype=jnp.float32))
+    with pytest.raises(ValueError, match="item shape"):
+        arr_tbl.parallel_insert(jnp.zeros((2, 3), dtype=jnp.int32))
+
+    with pytest.raises(ValueError, match="1D batch"):
+        arr_tbl.parallel_insert(jnp.zeros((2, 3, 2), dtype=jnp.int32))
+    table = HashTable.build((HashValueAB, jax.ShapeDtypeStruct((), jnp.int32)), 1, 16)
+    with pytest.raises(TypeError, match="structure"):
+        table.lookup({"item": HashValueAB.default(), "id": jnp.int32(0)})
+    with pytest.raises(ValueError, match="batch shapes"):
+        table.lookup_parallel((HashValueAB.default((2,)), jnp.arange(3, dtype=jnp.int32)))
+
+
+def test_hashtable_shape_is_independent_of_tuple_item_and_live_size():
+    # Author: tinker495. Downstream slot-aligned arrays include the padding bucket.
+    # They must retain their shape after an insert, an empty batch, and a duplicate.
+    table = HashTable.build(
+        (HashValueAB, jax.ShapeDtypeStruct((2,), jnp.int32)), 5, 13, bucket_size=3
+    )
+    assert table.shape == (27,) and int(table.size) == 0
+    key = (HashValueAB.default(), jnp.array([2, 3], dtype=jnp.int32))
+    table, inserted, idx = table.insert(key)
+    assert bool(inserted)
+    table, duplicate, other = table.insert(key)
+    assert not bool(duplicate) and int(idx.index) == int(other.index)
+    empty = (HashValueAB.default((0,)), jnp.zeros((0, 2), dtype=jnp.int32))
+    table, ins, present, empty_idx = table.parallel_insert(empty)
+    assert ins.shape == present.shape == empty_idx.shape == (0,)
+    assert table.shape == (27,) and int(table.size) == 1
+    assert jnp.array_equal(table[idx][1], key[1])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "uint"),
+    [
+        (jnp.float16, jnp.uint16),
+        (jnp.bfloat16, jnp.uint16),
+        (jnp.float32, jnp.uint32),
+        (jnp.float64, jnp.uint64),
+    ],
+)
+def test_float_hash_encoding_preserves_subnormal_bits(dtype, uint):
+    # Author: tinker495. Construct the smallest signed subnormals as integer bits
+    # so a device that flushes floating-point comparisons cannot mask a regression.
+    with jax.enable_x64():
+
+        class FloatKey(Xtructurable):
+            x: FieldDescriptor.scalar(dtype=dtype)
+
+        sign = 1 << (jnp.iinfo(uint).bits - 1)
+        keys = FloatKey(x=jnp.array([0, sign, 1, sign | 1], dtype=uint).view(dtype))
+        canonical = jnp.array([0, 0, 1, sign | 1], dtype=uint)
+        assert jnp.array_equal(keys.bytes, canonical.view(jnp.uint8))
+        expected = (
+            canonical.view(jnp.uint32).reshape(4, 2)
+            if uint == jnp.uint64
+            else canonical.astype(jnp.uint32)[:, None]
+        )
+        assert jnp.array_equal(keys.uint32ed, expected)
+        assert jnp.array_equal(jax.vmap(lambda item: item.uint32ed)(keys), expected)
+        assert xnp.unique_mask(keys, exact=True).tolist() == [True, False, True, True]
+        assert xnp.unique_mask(keys, key_fn=lambda row: row.x).tolist() == [True, False, True, True]
+        table = HashTable.build(FloatKey, 7, capacity=16)
+        _, _, probe = table.lookup_parallel_with_probe(keys)
+        assert jnp.array_equal(probe.uint32ed, expected)
+        table, inserted, _, _ = table.parallel_insert(keys, probe=probe)
+        assert inserted.tolist() == [True, False, True, True]
+        assert int(table.size) == 3
+
+
+def test_hashtable_nan_deduplication_uses_payload_bits_within_one_batch():
+    # Author: tinker495. Bitwise grouping coalesces matching NaN payloads within
+    # a batch, while subsequent equality-based lookups and insertions still miss.
+    keys = jnp.array([0x7FC00001, 0x7FC00001, 0x7FC00002], dtype=jnp.uint32).view(jnp.float32)
+    table = HashTable.build(jax.ShapeDtypeStruct((), jnp.float32), 9, capacity=16)
+    table, inserted, present, idx = table.parallel_insert(keys)
+    assert inserted.tolist() == present.tolist() == [True, False, True]
+    assert int(idx.index[0]) == int(idx.index[1]) != int(idx.index[2])
+    assert not bool(jnp.any(table.lookup_parallel(keys)[1]))
+    table, inserted_again, _ = table.insert(keys[0])
+    assert bool(inserted_again) and int(table.size) == 3
+
+
+def test_hashtable_checks_array_dtype_before_jit_narrows_keys():
+    # Author: tinker495. JAX can truncate host int64 values when x64 is off,
+    # causing a different key to be inserted. Validate even when a mask is false.
+    with jax.enable_x64(False):
+        table = HashTable.build(jax.ShapeDtypeStruct((), jnp.int32), 1, 16)
+        wide = np.array([2**32 + 1], dtype=np.int64)
+        with pytest.raises(TypeError, match="dtype"):
+            table.insert(wide[0])
+        for filled in (True, False):
+            with pytest.raises(TypeError, match="dtype"):
+                table.lookup_parallel(wide, filled=filled)
+        with pytest.raises(TypeError, match="dtype"):
+            HashTable.build(jax.ShapeDtypeStruct((), jnp.float64), 1, 16)
+        with pytest.raises(TypeError, match="DType Kind"):
+            HashTable.build(jax.ShapeDtypeStruct((), jnp.complex64), 1, 16)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "canonical"),
+    [(jnp.float8_e5m2, 0), (jnp.float8_e4m3fn, 0), (jnp.float8_e4m3fnuz, 128)],
+)
+def test_float8_byte_encoding_respects_unsigned_zero_formats(dtype, canonical):
+    # Author: tinker495. FNUZ uses 0x80 for NaN. Only a signed-zero format
+    # can clear that bit pattern, and adjacent subnormals must stay intact.
+    class Float8Key(Xtructurable):
+        x: FieldDescriptor.scalar(dtype=dtype)
+
+    keys = Float8Key(x=jnp.array([1, 128, 129], dtype=jnp.uint8).view(dtype))
+    assert keys.bytes.tolist() == [1, canonical, 129]
+
+
+def test_mixed_keys_keep_batch_axis_across_zero_leaf_components():
+    # Author: tinker495. A metadata-only component contributes no batch axis
+    # or key bytes. A full batch still needs one independent slot per data row.
+    class Metadata(Xtructurable):
+        pass
+
+    spec = (Metadata, jax.ShapeDtypeStruct((), jnp.uint32))
+    table = HashTable.build(spec, seed=7, capacity=1024)
+    batch = (Metadata(), jnp.arange(1024, dtype=jnp.uint32))
+    table, inserted, present, idx = table.parallel_insert(batch)
+    assert bool(jnp.all(inserted & present))
+    assert int(table.size) == 1024 and table.shape == (2056,)
+    assert jnp.array_equal(table[idx][1], batch[1])
+    assert bool(jnp.all(table.lookup_parallel(batch)[1]))
+    _, found = table.lookup((Metadata(), jnp.uint32(0)))
+    assert bool(found)
+
+
+def test_hashtable_rejects_narrowing_after_x64_mode_change():
+    # Author: tinker495. A matching host dtype can still narrow at dispatch if
+    # x64 changes after build. The original high bits must remain addressable.
+    keys = np.arange(1024, dtype=np.int64) + 2**32
+    with jax.enable_x64():
+        table = HashTable.build(jax.ShapeDtypeStruct((), jnp.int64), 1, 1024)
+        table, inserted, _, idx = table.parallel_insert(keys)
+        assert bool(jnp.all(inserted))
+    with jax.enable_x64(False):
+        with pytest.raises(TypeError, match="x64"):
+            table.lookup_parallel(keys)
+        with pytest.raises(TypeError, match="x64"):
+            table.insert(keys[0])
+    with jax.enable_x64():
+        assert jnp.array_equal(table[idx], keys)
