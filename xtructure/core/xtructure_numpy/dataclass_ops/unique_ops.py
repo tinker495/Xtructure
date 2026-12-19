@@ -181,10 +181,7 @@ def unique_mask(
             _, group_ids = jnp.unique(val, axis=0, size=n, return_inverse=True)
             val = group_ids.astype(jnp.uint32)
 
-    blocks = [
-        batched_leaf_to_uint32_rows(leaf, n, normalize_float_zero=True)
-        for leaf in jax.tree_util.tree_leaves(val)
-    ]
+    blocks = [batched_leaf_to_uint32_rows(leaf, n) for leaf in jax.tree_util.tree_leaves(val)]
     perm, starts = _unique_mask_from_uint32_rows(blocks, n, key, filled, exact)
     mask = jnp.zeros(n, dtype=jnp.bool_).at[perm].set(starts, unique_indices=True)
     if not return_index and not return_inverse:

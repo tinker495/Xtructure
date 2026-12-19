@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import chex
 import jax
 import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
-from ..core.protocol import Xtructurable
 from ..numpy import update_on_condition, where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
@@ -21,9 +21,12 @@ from .hash_utils import (
 from .lookup import _hashtable_lookup_bucket_jit, _hashtable_lookup_parallel_internal
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
+if TYPE_CHECKING:
+    from .table import HashTable
+
 
 def _allocate_initial_bucket_slots(
-    table: Any,
+    table: HashTable,
     index: BucketIdx,
     updatable: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
@@ -70,7 +73,7 @@ def _allocate_initial_bucket_slots(
 
 
 def _allocate_bucket_slots(
-    table: Any,
+    table: HashTable,
     index: BucketIdx,
     probe_steps: jax.Array,
     updatable: jax.Array,
@@ -179,43 +182,31 @@ def _allocate_bucket_slots(
 
 
 @jax.jit
-def _hashtable_insert_jit(table: Any, input: Xtructurable) -> tuple[Any, jax.Array, HashIdx]:
-    def _update_table(table: Any, input: Xtructurable, idx: BucketIdx, fingerprint: chex.Array):
-        table = table.replace(
-            table=table.table.at[idx.index * table.bucket_size + idx.slot_index].set(input),
-            fingerprints=table.fingerprints.at[idx.index * table.bucket_size + idx.slot_index].set(
-                fingerprint
-            ),
+def _hashtable_insert_jit(table: HashTable, input: Any) -> tuple[HashTable, jax.Array, HashIdx]:
+    idx, found, fingerprint = _hashtable_lookup_bucket_jit(table, input)
+    flat = idx.index * SIZE_DTYPE(table.bucket_size) + idx.slot_index
+    can_insert = ~found & (idx.slot_index.astype(SIZE_DTYPE) >= table.bucket_fill_levels[idx.index])
+
+    def _insert():
+        return replace(
+            table,
+            table=jax.tree.map(lambda s, v: s.at[flat].set(v), table.table, input),
+            fingerprints=table.fingerprints.at[flat].set(fingerprint),
             bucket_fill_levels=table.bucket_fill_levels.at[idx.index].add(SIZE_DTYPE(1)),
             size=table.size + 1,
         )
-        return table
 
-    idx, found, fingerprint = _hashtable_lookup_bucket_jit(table, input)
-
-    is_empty = idx.slot_index.astype(SIZE_DTYPE) >= table.bucket_fill_levels[idx.index]
-    can_insert = jnp.logical_and(~found, is_empty)
-
-    def _no_insert():
-        return table
-
-    def _do_insert():
-        return _update_table(table, input, idx, fingerprint)
-
-    table = jax.lax.cond(can_insert, _do_insert, _no_insert)
-    inserted = can_insert
-    bucket_size_u32 = SIZE_DTYPE(table.bucket_size)
-    return table, inserted, HashIdx(index=idx.index * bucket_size_u32 + idx.slot_index)
+    return jax.lax.cond(can_insert, _insert, lambda: table), can_insert, HashIdx(index=flat)
 
 
 def _hashtable_parallel_insert_internal(
-    table: Any,
-    inputs: Xtructurable,
+    table: HashTable,
+    inputs: Any,
     probe_steps: jax.Array,
     index: BucketIdx,
     updatable: jax.Array,
     fingerprints: jax.Array,
-) -> tuple[Any, BucketIdx, jax.Array]:
+) -> tuple[HashTable, BucketIdx, jax.Array]:
     initial_slots, all_fit = _allocate_initial_bucket_slots(table, index, updatable)
     index, pending = jax.lax.cond(
         all_fit,
@@ -231,15 +222,11 @@ def _hashtable_parallel_insert_internal(
     flat_indices = index.index * SIZE_DTYPE(table.bucket_size) + index.slot_index.astype(SIZE_DTYPE)
 
     # Both allocators assign distinct slots to successful writers.
-    new_table = table.table.at[flat_indices].set_as_condition(
-        successful, inputs, unique_indices=True
-    )
-
-    new_fingerprints = update_on_condition(
-        table.fingerprints,
+    new_table, new_fingerprints = update_on_condition(
+        (table.table, table.fingerprints),
         flat_indices,
         successful,
-        fingerprints.astype(jnp.uint32),
+        (inputs, fingerprints.astype(jnp.uint32)),
         unique_indices=True,
     )
     new_bucket_fill_levels = table.bucket_fill_levels.at[index.index].add(
@@ -247,7 +234,8 @@ def _hashtable_parallel_insert_internal(
     )
     new_size = table.size + jnp.sum(successful, dtype=SIZE_DTYPE)
 
-    table = table.replace(
+    table = replace(
+        table,
         table=new_table,
         fingerprints=new_fingerprints,
         bucket_fill_levels=new_bucket_fill_levels,
@@ -257,14 +245,14 @@ def _hashtable_parallel_insert_internal(
 
 
 def _commit_resolved_slots(
-    table: Any,
-    inputs: Xtructurable,
+    table: HashTable,
+    inputs: Any,
     idx: BucketIdx,
     found: jax.Array,
     unique_filled: jax.Array,
     steps: jax.Array,
     fingerprints: jax.Array,
-) -> tuple[Any, jax.Array, jax.Array, BucketIdx]:
+) -> tuple[HashTable, jax.Array, jax.Array, BucketIdx]:
     updatable = jnp.logical_and(~found, unique_filled)
 
     updated_table, inserted_idx, inserted = _hashtable_parallel_insert_internal(
@@ -277,14 +265,17 @@ def _commit_resolved_slots(
 
 @jax.jit
 def _parallel_insert_resolved_jit(
-    table: Any, inputs: Xtructurable, slots: ResolvedHashSlots, filled: jax.Array
-) -> tuple[Any, jax.Array, jax.Array, HashIdx]:
-    if len(inputs.shape) != 1 or filled.shape != inputs.shape or filled.dtype != jnp.bool_:
+    table: HashTable, inputs: Any, slots: ResolvedHashSlots, filled: jax.Array
+) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
+    batch_shape = table.key_spec.batch_shape_for(
+        inputs, op_name="HashTable.parallel_insert_resolved"
+    )
+    if len(batch_shape) != 1 or filled.shape != batch_shape or filled.dtype != jnp.bool_:
         raise ValueError("filled must be a boolean vector aligned with a 1D input batch")
-    if any(leaf.shape != inputs.shape for leaf in jax.tree.leaves(slots)):
+    if any(leaf.shape != batch_shape for leaf in jax.tree.leaves(slots)):
         raise ValueError("resolved slots must be row-aligned with inputs")
-    if inputs.shape[0] == 0:
-        return table, filled, filled, HashIdx(index=jnp.zeros(inputs.shape, dtype=SIZE_DTYPE))
+    if batch_shape[0] == 0:
+        return table, filled, filled, HashIdx(index=jnp.zeros(batch_shape, dtype=SIZE_DTYPE))
     idx = BucketIdx(
         index=jnp.where(filled, slots.bucket.index, slots.initial_bucket),
         slot_index=jnp.where(filled, slots.bucket.slot_index, SLOT_IDX_DTYPE(0)),
@@ -299,22 +290,31 @@ def _parallel_insert_resolved_jit(
 
 @partial(jax.jit, static_argnames=("assume_unique",))
 def _hashtable_parallel_insert_jit(
-    table: Any,
-    inputs: Xtructurable,
+    table: HashTable,
+    inputs: Any,
     filled: chex.Array | bool | None = None,
     unique_key: chex.Array | None = None,
     probe: HashTableProbe | None = None,
     assume_unique: bool = False,
-):
-    if filled is None:
-        filled = jnp.ones(inputs.shape, dtype=jnp.bool_)
-
-    filled = jnp.asarray(filled)
-    batch_len = inputs.shape
+) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
+    batch_shape = table.key_spec.batch_shape_for(inputs, op_name="HashTable.parallel_insert")
+    if len(batch_shape) != 1:
+        raise ValueError(f"parallel_insert expects a 1D batch, got shape {batch_shape}")
+    filled = (
+        jnp.ones(batch_shape, dtype=jnp.bool_)
+        if filled is None
+        else jnp.asarray(filled, dtype=jnp.bool_)
+    )
+    if filled.shape not in ((), batch_shape):
+        raise ValueError(f"filled shape {filled.shape} does not match batch shape {batch_shape}")
+    if unique_key is not None and unique_key.shape != batch_shape:
+        raise ValueError(
+            f"unique_key shape {unique_key.shape} does not match batch shape {batch_shape}"
+        )
     if probe is not None:
-        _check_probe_matches_inputs(probe, inputs)
+        _check_probe_matches_inputs(probe, batch_shape)
 
-    def _process_insert(filled_mask):
+    def _process_insert(filled_mask: jax.Array):
         local_probe = (
             probe
             if probe is not None
@@ -340,7 +340,7 @@ def _hashtable_parallel_insert_jit(
                 row_hash=fingerprints,
             )
 
-        idx = BucketIdx(index=initial_idx, slot_index=jnp.zeros(batch_len, dtype=SLOT_IDX_DTYPE))
+        idx = BucketIdx(index=initial_idx, slot_index=jnp.zeros(batch_shape, dtype=SLOT_IDX_DTYPE))
 
         initial_found = jnp.logical_not(unique_filled)
         idx, found = jax.lax.cond(
@@ -364,19 +364,16 @@ def _hashtable_parallel_insert_jit(
         indices += placed.slot_index[representative_indices]
         return updated_table, inserted, present, HashIdx(index=indices)
 
-    def _empty_insert(_):
-        return (
-            table,
-            jnp.zeros(batch_len, dtype=jnp.bool_),
-            jnp.zeros(batch_len, dtype=jnp.bool_),
-            HashIdx(index=jnp.zeros(batch_len, dtype=SIZE_DTYPE)),
-        )
+    def _empty_insert():
+        empty = jnp.zeros(batch_shape, dtype=jnp.bool_)
+        return table, empty, empty, HashIdx(index=jnp.zeros(batch_shape, dtype=SIZE_DTYPE))
 
+    if batch_shape[0] == 0:
+        return _empty_insert()
     if filled.ndim == 0:
         return jax.lax.cond(
             filled,
-            lambda: _process_insert(jnp.ones(batch_len, dtype=jnp.bool_)),
-            lambda: _empty_insert(None),
+            lambda: _process_insert(jnp.ones(batch_shape, dtype=jnp.bool_)),
+            _empty_insert,
         )
-    else:
-        return _process_insert(filled)
+    return _process_insert(filled)

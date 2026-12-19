@@ -209,6 +209,36 @@ class ItemSpec:
                 allocated.append(leaf.default(batch_shape))
         return jax.tree_util.tree_unflatten(self.treedef, allocated)
 
+    def batch_shape_for(self, data: Any, *, op_name: str) -> tuple[int, ...]:
+        """Validate item leaves and infer their shared leading axes at trace time."""
+        leaves, treedef = jax.tree.flatten(data, is_leaf=is_payload_leaf)
+        if treedef != self.treedef:
+            raise TypeError(f"{op_name} expected structure {self.treedef}, got {treedef}.")
+        batch_shape = None
+        for leaf, spec in zip(leaves, self.leaves, strict=True):
+            if isinstance(spec, ArraySpec):
+                if not isinstance(leaf, (jax.Array, np.ndarray, np.generic)):
+                    raise TypeError(f"{op_name} expected an array, got {type(leaf).__name__}.")
+                if leaf.dtype != spec.dtype:
+                    raise TypeError(f"{op_name} expected dtype {spec.dtype}, got {leaf.dtype}.")
+                split = leaf.ndim - len(spec.shape)
+                if split < 0 or leaf.shape[split:] != spec.shape:
+                    raise ValueError(
+                        f"{op_name} expected trailing item shape {spec.shape}, got {leaf.shape}."
+                    )
+                leading = leaf.shape[:split]
+            else:
+                if not isinstance(leaf, spec):
+                    raise TypeError(
+                        f"{op_name} expected {spec.__name__}, got {type(leaf).__name__}."
+                    )
+                leading = leaf.shape
+            if batch_shape is not None and leading != batch_shape:
+                raise ValueError(f"{op_name} mismatched batch shapes {batch_shape} and {leading}.")
+            batch_shape = leading
+        assert batch_shape is not None
+        return batch_shape
+
 
 def _has_empty_container(node: Any) -> bool:
     """Return ``True`` if ``node`` contains an empty built-in container."""
