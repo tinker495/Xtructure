@@ -1,4 +1,6 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('CI PR {0} into {1}', github.event.pull_request.number, github.base_ref) || 'Manual CI' }}
 
 on:
   pull_request:

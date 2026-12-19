@@ -735,28 +735,37 @@ def check_checkout_alignment(root: Path) -> list[str]:
     if not (root / ".git").exists():
         return []
     try:
-        counts = subprocess.run(
-            ["git", "rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main"],
+        # Source archives and single-branch clones may lack the tracking ref.
+        ref = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", "refs/remotes/origin/main"],
             cwd=root,
-            capture_output=True,
-            text=True,
             check=False,
             timeout=10,
         )
-        if counts.returncode:
-            # Archives, new clones and shallow CI checkouts may lack the tracking ref.
+        if ref.returncode == 1:
             return []
-        ahead, behind = map(int, counts.stdout.split())
+        ref.check_returncode()
+        counts = subprocess.check_output(
+            ["git", "rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main"],
+            cwd=root,
+            text=True,
+            timeout=10,
+        )
+        ahead, behind = map(int, counts.split())
         branch = subprocess.check_output(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=root,
             text=True,
             timeout=10,
         ).strip()
-    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return [f"{root.name}: cannot check origin/main alignment: {exc}"]
     if behind:
         return [f"{root.name} ({branch}) is {behind} commit(s) behind origin/main; check the base."]
+    if ahead and branch == "main":
+        return [
+            f"{root.name} (main) is {ahead} commit(s) ahead of origin/main; check local commits."
+        ]
     if not ahead and branch not in {"main", "HEAD"}:
         return [f"{root.name} ({branch}) is already included in origin/main; check the branch."]
     return []
@@ -778,7 +787,7 @@ def main() -> int:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Skip network `git ls-remote` check (default; kept for CI compatibility)",
+        help="Skip upstream network checks and local origin/main warnings",
     )
     args = parser.parse_args()
     root = args.root.resolve()
