@@ -23,6 +23,11 @@ from ..core.xtructure_numpy.dataclass_ops.batch_ops import pad
 
 _Value = TypeVar("_Value")
 _MOSAIC_MIN_ELEMENTS = 512
+_MOSAIC_SUPPORTED_DTYPES = (jnp.float16, jnp.float32)
+# Sort-incoming-then-merge wins over a single 2*n stable sort on CUDA within this range;
+# outside it (small blocks, >131,072 blocks, or non-CUDA targets), one stable sort is faster.
+_SORT_BEFORE_MERGE_MIN_BATCH = 8_192
+_SORT_BEFORE_MERGE_MAX_BATCH = 131_072
 
 
 def _pad_batch_payload(val: Any, pad_after: int, *, op_name: str) -> Any:
@@ -44,10 +49,9 @@ def _pad_batch_payload(val: Any, pad_after: int, *, op_name: str) -> Any:
     return jax.tree_util.tree_unflatten(treedef, padded)
 
 
-def _use_mosaic(a: jax.Array, b: jax.Array) -> bool:
-    if a.size + b.size < _MOSAIC_MIN_ELEMENTS or a.dtype != b.dtype:
-        return False
-    if a.dtype not in (jnp.float16, jnp.float32):
+def _supports_mosaic_cuda(dtype: Any) -> bool:
+    """Return True when the active trace target supports the CUDA Mosaic merge kernel."""
+    if jnp.dtype(dtype) not in _MOSAIC_SUPPORTED_DTYPES:
         return False
     if jax.__version_info__ < (0, 12, 1) or target_platform() != "gpu":
         return False
@@ -65,18 +69,36 @@ def _use_mosaic(a: jax.Array, b: jax.Array) -> bool:
     )
 
 
+def _use_mosaic_block(block_size: int, dtype: Any) -> bool:
+    """Select the merge backend once for two nonempty equal-length, equal-dtype heap blocks."""
+    return 2 * block_size >= _MOSAIC_MIN_ELEMENTS and _supports_mosaic_cuda(dtype)
+
+
+def _use_mosaic(a: jax.Array, b: jax.Array) -> bool:
+    """Select the merge backend for arbitrary-length external key arrays."""
+    if a.size + b.size < _MOSAIC_MIN_ELEMENTS or a.dtype != b.dtype:
+        return False
+    return _supports_mosaic_cuda(a.dtype)
+
+
+def _merge_sorted_keys_with_backend(
+    a: jax.Array, b: jax.Array, *, use_mosaic: bool
+) -> tuple[jax.Array, jax.Array]:
+    if use_mosaic:
+        from ._mosaic import merge_mosaic
+
+        # Inputs can be committed to CPU even when CUDA is the default device.
+        return jax.lax.platform_dependent(a, b, cuda=merge_mosaic, default=_merge_xla)
+    return _merge_xla(a, b)
+
+
 @jax.jit
 def merge_sorted_keys(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Preserve A-before-B ties, including +inf padding, on every backend."""
     size = a.size + b.size
     if not a.size or not b.size:
         return jnp.concatenate((a, b)), jnp.arange(size, dtype=jnp.int32)
-    if _use_mosaic(a, b):
-        from ._mosaic import merge_mosaic
-
-        # Inputs can be committed to CPU even when CUDA is the default device.
-        return jax.lax.platform_dependent(a, b, cuda=merge_mosaic, default=_merge_xla)
-    return _merge_xla(a, b)
+    return _merge_sorted_keys_with_backend(a, b, use_mosaic=_use_mosaic(a, b))
 
 
 def _merge_xla(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -92,6 +114,21 @@ def sort_arrays(k: jax.Array, v: _Value) -> tuple[jax.Array, _Value]:
     return keys, tree_index(v, order)
 
 
+def _merge_fixed_block_arrays(
+    ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value, *, use_mosaic: bool
+) -> tuple[jax.Array, _Value]:
+    keys, order = _merge_sorted_keys_with_backend(ak, bk, use_mosaic=use_mosaic)
+    return keys, tree_index(tree_concatenate(av, bv, axis=0), order)
+
+
+def _merge_fixed_block_split(
+    ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value, *, use_mosaic: bool
+) -> tuple[jax.Array, _Value, jax.Array, _Value]:
+    keys, values = _merge_fixed_block_arrays(ak, av, bk, bv, use_mosaic=use_mosaic)
+    n = ak.shape[0]
+    return keys[:n], tree_slice(values, 0, n), keys[n:], tree_slice(values, n, 2 * n)
+
+
 def merge_arrays(ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value) -> tuple[jax.Array, _Value]:
     """Keep A before B for equal keys, including +inf padding."""
     keys, order = merge_sorted_keys(ak, bk)
@@ -103,6 +140,10 @@ def merge_sort_split(
     ak: jax.Array, av: _Value, bk: jax.Array, bv: _Value
 ) -> tuple[jax.Array, _Value, jax.Array, _Value]:
     """Split the merged block at the original width of A."""
+    if ak.ndim == 1 and ak.shape == bk.shape and ak.size > 0 and ak.dtype == bk.dtype:
+        return _merge_fixed_block_split(
+            ak, av, bk, bv, use_mosaic=_use_mosaic_block(ak.shape[0], ak.dtype)
+        )
     keys, values = merge_arrays(ak, av, bk, bv)
     n = ak.shape[0]
     return keys[:n], tree_slice(values, 0, n), keys[n:], tree_slice(values, n, 2 * n)
@@ -128,7 +169,13 @@ def _bgpq_merge_buffer_jit(heap: Any, blockk: jax.Array, blockv: Any):
     n = int(heap.batch_size)
     blockk = jnp.asarray(blockk, dtype=heap.key_store.dtype)
     blockv = tree_cast_like(blockv, heap.val_buffer)
-    sorted_key, val = merge_arrays(blockk, blockv, heap.key_buffer, heap.val_buffer)
+    sorted_key, val = _merge_fixed_block_arrays(
+        blockk,
+        blockv,
+        heap.key_buffer,
+        heap.val_buffer,
+        use_mosaic=_use_mosaic_block(n, blockk.dtype),
+    )
 
     # Check for active elements (non-infinity)
     n_filled = jnp.sum(jnp.isfinite(sorted_key), dtype=SIZE_DTYPE)
@@ -174,7 +221,12 @@ def _heapify_rounds(branch_size: int) -> int:
 
 
 def _bgpq_insert_heapify_internal(
-    heap: Any, block_key: jax.Array, block_val: Any, active: jax.Array
+    heap: Any,
+    block_key: jax.Array,
+    block_val: Any,
+    active: jax.Array,
+    *,
+    use_mosaic: bool,
 ):
     """Sift toward a free leaf or the eviction row. The root was already merged."""
     full = heap.heap_size >= heap.branch_size - 1
@@ -191,8 +243,12 @@ def _bgpq_insert_heapify_internal(
 
         def sink(_, carry):
             h, node, keys, values = carry
-            head, head_values, tail, tail_values = merge_sort_split(
-                h.key_store[node], tree_index(h.val_store, node), keys, values
+            head, head_values, tail, tail_values = _merge_fixed_block_split(
+                h.key_store[node],
+                tree_index(h.val_store, node),
+                keys,
+                values,
+                use_mosaic=use_mosaic,
             )
             h = h.replace(
                 key_store=h.key_store.at[node].set(head, mode="drop"),
@@ -221,11 +277,20 @@ def _bgpq_insert_heapify_internal(
     return heap, added
 
 
-def _store_insert(heap: Any, block_val: Any, root: jax.Array, order: jax.Array):
+def _store_insert(
+    heap: Any,
+    block_val: Any,
+    root: jax.Array,
+    order: jax.Array,
+    *,
+    use_mosaic: bool,
+):
     n = heap.batch_size
     # Compose the root and buffer permutations before gathering large payloads.
     # Sources are the old root, the incoming block, then the n buffer slots.
-    remainder, tails = merge_sorted_keys(root[n:], heap.key_buffer)
+    remainder, tails = _merge_sorted_keys_with_backend(
+        root[n:], heap.key_buffer, use_mosaic=use_mosaic
+    )
     sources = jnp.concatenate((order[n:], jnp.arange(2 * n, 3 * n, dtype=jnp.int32)))
     permutation = sources[tails]
     count = jnp.sum(jnp.isfinite(remainder), dtype=SIZE_DTYPE)
@@ -247,7 +312,11 @@ def _store_insert(heap: Any, block_val: Any, root: jax.Array, order: jax.Array):
         buffer_size=jnp.where(overflow, count - n, count),
     )
     heap, added = _bgpq_insert_heapify_internal(
-        heap, remainder[:n], tree_index(values, permutation[:n]), overflow
+        heap,
+        remainder[:n],
+        tree_index(values, permutation[:n]),
+        overflow,
+        use_mosaic=use_mosaic,
     )
     return heap.replace(heap_size=SIZE_DTYPE(heap.heap_size + added))
 
@@ -258,24 +327,36 @@ def _bgpq_insert_jit(heap: Any, block_key: jax.Array, block_val: Any):
     old_root = heap.key_store[0]
     block_key = jnp.asarray(block_key, dtype=old_root.dtype)
     block_val = tree_cast_like(block_val, heap.val_buffer)
-    if 8_192 <= n <= 131_072 and _use_mosaic(old_root, block_key):
+    use_mosaic = _use_mosaic_block(n, old_root.dtype)
+    if _SORT_BEFORE_MERGE_MIN_BATCH <= n <= _SORT_BEFORE_MERGE_MAX_BATCH and use_mosaic:
         # Sort only the incoming block. Original positions break ties and keep
         # the sort in the same GPU command buffer as the subsequent merges.
         positions = jnp.arange(n, dtype=jnp.int32)
         keys, order = jax.lax.sort((block_key, positions), num_keys=2, is_stable=False)
-        root, ranks = merge_sorted_keys(old_root, keys)
+        root, ranks = _merge_sorted_keys_with_backend(old_root, keys, use_mosaic=True)
         sources = jnp.concatenate((positions, order + n))
-        return _store_insert(heap, block_val, root, sources[ranks])
+        return _store_insert(heap, block_val, root, sources[ranks], use_mosaic=True)
 
-    # A single stable sort handles small sizes and non-CUDA backends.
-    return _store_insert(heap, block_val, *_stable_order(jnp.concatenate((old_root, block_key))))
+    # A single stable sort handles small sizes, >131,072 blocks, and non-CUDA backends.
+    return _store_insert(
+        heap,
+        block_val,
+        *_stable_order(jnp.concatenate((old_root, block_key))),
+        use_mosaic=use_mosaic,
+    )
 
 
 @jax.jit
 def _bgpq_insert_sorted_jit(heap: Any, block_key: jax.Array, block_val: Any):
     block_key = jnp.asarray(block_key, dtype=heap.key_store.dtype)
     block_val = tree_cast_like(block_val, heap.val_buffer)
-    return _store_insert(heap, block_val, *merge_sorted_keys(heap.key_store[0], block_key))
+    use_mosaic = _use_mosaic_block(heap.batch_size, block_key.dtype)
+    return _store_insert(
+        heap,
+        block_val,
+        *_merge_sorted_keys_with_backend(heap.key_store[0], block_key, use_mosaic=use_mosaic),
+        use_mosaic=use_mosaic,
+    )
 
 
 @jax.jit
