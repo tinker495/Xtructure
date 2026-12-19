@@ -238,19 +238,18 @@ def _sort_keys_with_perm(
     return sorted_keys, perm
 
 
-def _gather_by_indices(
-    data_arr: jax.Array, indices: jax.Array, axis: int, key_ndim: int
-) -> jax.Array:
-    """Gather from ``data_arr`` using key-shaped ``indices`` along normalized ``axis``."""
-    if key_ndim == 1 and axis == 0:
-        return jnp.take(data_arr, indices, axis=0)
-    expanded = indices
-    for _ in range(data_arr.ndim - indices.ndim):
-        expanded = expanded[..., None]
-    target_shape = list(data_arr.shape)
-    target_shape[axis] = indices.shape[axis]
-    expanded = jnp.broadcast_to(expanded, tuple(target_shape))
-    return jnp.take_along_axis(data_arr, expanded, axis=axis)
+def _gather_by_indices(data_arr: jax.Array, indices: jax.Array, axis: int) -> jax.Array:
+    """Gather in-bounds sort or top-k indices along a normalized batch axis."""
+    if indices.ndim == 1:
+        return jnp.take(data_arr, indices, axis=axis, mode="clip")
+    # Singleton payload axes let JAX gather whole slices with one index per key.
+    return jnp.take_along_axis(
+        data_arr,
+        indices.reshape(indices.shape + (1,) * (data_arr.ndim - indices.ndim)),
+        axis=axis,
+        mode="clip",
+        wrap_negative_indices=False,
+    )
 
 
 def _topk_indices(
@@ -264,8 +263,7 @@ def _topk_indices(
         moved = jnp.moveaxis(work_keys, norm_axis, -1)
         _, moved_indices = jax.lax.top_k(moved, k)
         indices = jnp.moveaxis(moved_indices, -1, norm_axis)
-    top_keys = jnp.take_along_axis(keys_arr, indices, axis=norm_axis)
-    return top_keys, indices
+    return _gather_by_indices(keys_arr, indices, norm_axis), indices
 
 
 _SEGMENT_REDUCERS = {
@@ -378,5 +376,4 @@ def _segmented_sort_perm(
     sort_keys = _order_reversing_key(keys_arr) if descending else keys_arr
     lanes = jnp.arange(n, dtype=jnp.int32)
     _, _, perm = jax.lax.sort((seg, sort_keys, lanes), dimension=0, num_keys=2, is_stable=stable)
-    sorted_keys = jnp.take(keys_arr, perm, axis=0)
-    return sorted_keys, perm
+    return _gather_by_indices(keys_arr, perm, 0), perm
