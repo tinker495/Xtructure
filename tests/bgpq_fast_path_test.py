@@ -1,24 +1,10 @@
-import os
-
+# Author: tinker495. Small batch_size=4 BGPQ fast-path tests are CPU-valid
+# contract checks and run in Tier 1 PR CI rather than behind a GPU opt-in gate.
 import jax
 import jax.numpy as jnp
-import pytest
 
 from tests.testdata import HeapValueABC
 from xtructure import BGPQ
-
-# Author: tinker495. Migrate BGPQ fast-path tests from the retired `pallas_heap`
-# marker to the standardized `gpu` marker for strict marker checks.
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        os.environ.get("XTRUCTURE_RUN_PALLAS_HEAP_TESTS") != "1",
-        reason=(
-            "BGPQ fast-path tests exercise the same hardware-specific JIT/Pallas lane "
-            "as heap_test.py; set XTRUCTURE_RUN_PALLAS_HEAP_TESTS=1 to run them."
-        ),
-    ),
-]
 
 
 def test_empty_heap_insert_populates_root_without_buffering():

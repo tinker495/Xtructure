@@ -1,22 +1,31 @@
 """Packed storage byte counts across supported widths and invalid inputs."""
 
-import numpy as np
+import jax.numpy as jnp
 import pytest
 
-from xtructure.core.layout.bitpack import packed_num_bytes
+from xtructure.core.layout.bitpack import packed_num_bytes, to_uint8
 
 
-@pytest.mark.parametrize("active_bits", range(1, 33))
-@pytest.mark.parametrize("num_values", [0, 1, 2, 7, 8, 9, 15, 16, 31, 54, 100, 4096])
-def test_packed_num_bytes_matches_block_formula(num_values, active_bits):
-    """Byte count is block_count * bytes_per_block at every supported width.
+@pytest.mark.parametrize("active_bits", range(1, 9))
+def test_packed_num_bytes_matches_to_uint8_byte_widths(active_bits):
+    # Author: tinker495. Verify packed_num_bytes against the actual emitted length
+    # of to_uint8 across 1..8-bit widths and lengths 0..16 so a re-specialization
+    # for 1/2/4/8 bits cannot silently drift from the encoder's stored byte shape.
+    dtype = jnp.bool_ if active_bits == 1 else jnp.uint8
+    for num_values in range(0, 17):
+        values = jnp.zeros((num_values,), dtype=dtype)
+        encoded = to_uint8(values, active_bits=active_bits)
+        assert packed_num_bytes(num_values, active_bits) == int(encoded.shape[0])
 
-    The historical special cases for 1 / 8 / 2 / 4 bits were exactly this
-    formula; the guard keeps a re-specialisation from changing stored shapes.
-    """
-    block_bits = int(np.lcm(active_bits, 8))
-    expected = -(-num_values // (block_bits // active_bits)) * (block_bits // 8)
-    assert packed_num_bytes(num_values, active_bits) == expected
+
+@pytest.mark.parametrize("active_bits", [9, 12, 16, 24, 27, 32])
+def test_packed_num_bytes_matches_to_uint8_wide_widths(active_bits):
+    # Author: tinker495. Check multi-byte widths (>8 bits) against to_uint8 output
+    # length across block boundaries without mirroring packed_num_bytes' own lcm math.
+    for num_values in (0, 1, 2, 7, 8, 9, 15, 16):
+        values = jnp.zeros((num_values,), dtype=jnp.uint32)
+        encoded = to_uint8(values, active_bits=active_bits)
+        assert packed_num_bytes(num_values, active_bits) == int(encoded.shape[0])
 
 
 @pytest.mark.parametrize(

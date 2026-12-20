@@ -124,7 +124,11 @@ def test_same_state_insert_at_batch():
         )
 
 
+@pytest.mark.slow
+@pytest.mark.gpu
 def test_large_hash_table():
+    # Author: tinker495. 10M-key insert/lookup stress test belongs in the GPU/slow
+    # lane rather than blocking per-PR CPU CI for ~55s per run.
     count = int(1e7)
     batch = int(1e4)
     table: HashTable = HashTable.build(HashValueAB, 1, count)
@@ -287,8 +291,20 @@ def test_hash_is_instance_layout_aware():
 
 
 def test_uint32ed_unstructured_raises():
-    # TODO: Construct an UNSTRUCTURED instance once the construction path is known.
-    pytest.skip("UNSTRUCTURED construction path TBD")
+    # Author: tinker495. Raw PyTree reconstruction can produce mismatched field
+    # batch shapes (UNSTRUCTURED); hashing surfaces must fail loudly with ValueError.
+    sample = HashValueAB.default((2,))
+    leaves, treedef = jax.tree_util.tree_flatten(sample)
+    unstructured = jax.tree_util.tree_unflatten(
+        treedef,
+        [leaves[0], jnp.zeros((3, 1, 2), dtype=jnp.uint32)],
+    )
+    with pytest.raises(ValueError, match="field batch shapes disagree"):
+        _ = unstructured.uint32ed
+    with pytest.raises(ValueError, match="field batch shapes disagree"):
+        _ = unstructured.hash()
+    with pytest.raises(ValueError, match="field batch shapes disagree"):
+        _ = unstructured.hash_with_uint32ed()
 
 
 def _assert_tables_bit_identical(a: HashTable, b: HashTable) -> None:
