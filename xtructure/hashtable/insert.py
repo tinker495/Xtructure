@@ -74,13 +74,13 @@ def _allocate_bucket_slots(
     probe_steps: jax.Array,
     updatable: jax.Array,
     initial_slots: jax.Array,
+    initial_probes: jax.Array,
 ) -> tuple[BucketIdx, jax.Array]:
     """Allocate stable per-bucket ranks and probe only bucket overflows.
 
-    Warm-starts from the ranked slots of :func:`_allocate_initial_bucket_slots`:
-    the prologue below must stay bit-equivalent to the first `_body` round with
-    every candidate pending, so the while loop only pays full-batch sorts for
-    genuine bucket overflows.
+    Warm-starts from the ranked slots of :func:`_allocate_initial_bucket_slots`
+    and carries forward ``initial_probes`` already spent by lookup so no key can
+    be placed at a probe depth ``>= max_probes`` that lookup would never visit.
     """
     batch_size = index.index.shape[0]
     batch_idx = jnp.arange(batch_size, dtype=jnp.uint32)
@@ -90,19 +90,15 @@ def _allocate_bucket_slots(
     bucket_size = SIZE_DTYPE(table.bucket_size)
     max_probes = SIZE_DTYPE(table.max_probes)
     probe_steps = jnp.asarray(probe_steps, dtype=SIZE_DTYPE)
+    probe_count = jnp.asarray(initial_probes, dtype=SIZE_DTYPE)
 
-    pending = jnp.asarray(updatable, dtype=jnp.bool_)
-    first_free = table.bucket_fill_levels[index.index]
-    rank_in_bucket = initial_slots - first_free
-    accepted = jnp.logical_and(
-        pending,
-        jnp.logical_and(initial_slots < bucket_size, rank_in_bucket <= max_probes),
-    )
+    pending = jnp.asarray(updatable, dtype=jnp.bool_) & (probe_count < max_probes)
+    accepted = pending & (initial_slots < bucket_size)
     slots = jnp.where(accepted, initial_slots, index.slot_index.astype(SIZE_DTYPE))
-    steps_to_next = jnp.maximum(SIZE_DTYPE(1), bucket_size - first_free)
-    overflow = pending & ~accepted & (initial_slots >= bucket_size) & (steps_to_next <= max_probes)
+    can_advance = (max_probes > bucket_size) & (probe_count < max_probes - bucket_size)
+    overflow = pending & ~accepted & (initial_slots >= bucket_size) & can_advance
     buckets = jnp.where(overflow, (index.index + probe_steps) & capacity_mask, index.index)
-    probe_count = jnp.where(overflow, steps_to_next, SIZE_DTYPE(0))
+    probe_count = jnp.where(overflow, probe_count + bucket_size, probe_count)
     pending = overflow
     assigned = accepted
 
@@ -144,9 +140,7 @@ def _allocate_bucket_slots(
         proposed_slots = first_free + rank_offset
         sorted_probe_count = probe_count[perm]
         accepted_sorted = (
-            sorted_pending
-            & (proposed_slots < bucket_size)
-            & (sorted_probe_count + rank_offset <= max_probes)
+            sorted_pending & (proposed_slots < bucket_size) & (sorted_probe_count < max_probes)
         )
 
         accepted = jnp.zeros_like(pending).at[perm].set(accepted_sorted)
@@ -154,16 +148,10 @@ def _allocate_bucket_slots(
         slots = jnp.where(accepted, proposed, slots)
         assigned = assigned | accepted
 
-        current_fill = table.bucket_fill_levels[buckets]
-        steps_to_next = jnp.maximum(SIZE_DTYPE(1), bucket_size - current_fill)
-        overflow = (
-            pending
-            & ~accepted
-            & (proposed >= bucket_size)
-            & (probe_count + steps_to_next <= max_probes)
-        )
+        can_advance = (max_probes > bucket_size) & (probe_count < max_probes - bucket_size)
+        overflow = pending & ~accepted & (proposed >= bucket_size) & can_advance
         buckets = jnp.where(overflow, (buckets + probe_steps) & capacity_mask, buckets)
-        probe_count = jnp.where(overflow, probe_count + steps_to_next, probe_count)
+        probe_count = jnp.where(overflow, probe_count + bucket_size, probe_count)
         return buckets, slots, overflow, assigned, probe_count
 
     buckets, slots, _, assigned, _ = jax.lax.while_loop(
@@ -181,7 +169,13 @@ def _allocate_bucket_slots(
 def _hashtable_insert_jit(table: HashTable, input: Any) -> tuple[HashTable, jax.Array, HashIdx]:
     idx, found, fingerprint = _hashtable_lookup_bucket_jit(table, input)
     flat = idx.index * SIZE_DTYPE(table.bucket_size) + idx.slot_index
-    can_insert = ~found & (idx.slot_index.astype(SIZE_DTYPE) >= table.bucket_fill_levels[idx.index])
+    slot_u32 = idx.slot_index.astype(SIZE_DTYPE)
+    can_insert = (
+        ~found
+        & (SIZE_DTYPE(table.max_probes) > SIZE_DTYPE(0))
+        & (slot_u32 < SIZE_DTYPE(table.bucket_size))
+        & (slot_u32 >= table.bucket_fill_levels[idx.index])
+    )
 
     def _insert():
         return replace(
@@ -202,7 +196,9 @@ def _hashtable_parallel_insert_internal(
     index: BucketIdx,
     updatable: jax.Array,
     fingerprints: jax.Array,
+    initial_probes: jax.Array,
 ) -> tuple[HashTable, BucketIdx, jax.Array]:
+    updatable = jnp.logical_and(updatable, initial_probes < SIZE_DTYPE(table.max_probes))
     initial_slots, all_fit = _allocate_initial_bucket_slots(table, index, updatable)
     index, pending = jax.lax.cond(
         all_fit,
@@ -210,7 +206,9 @@ def _hashtable_parallel_insert_internal(
             BucketIdx(index=index.index, slot_index=initial_slots.astype(SLOT_IDX_DTYPE)),
             jnp.zeros_like(updatable, dtype=jnp.bool_),
         ),
-        lambda: _allocate_bucket_slots(table, index, probe_steps, updatable, initial_slots),
+        lambda: _allocate_bucket_slots(
+            table, index, probe_steps, updatable, initial_slots, initial_probes
+        ),
     )
 
     successful = jnp.logical_and(updatable, jnp.logical_not(pending))
@@ -250,11 +248,12 @@ def _commit_resolved_slots(
     unique_filled: jax.Array,
     steps: jax.Array,
     fingerprints: jax.Array,
+    initial_probes: jax.Array,
 ) -> tuple[HashTable, jax.Array, jax.Array, BucketIdx]:
     updatable = jnp.logical_and(~found, unique_filled)
 
     updated_table, inserted_idx, inserted = _hashtable_parallel_insert_internal(
-        table, inputs, steps, idx, updatable, fingerprints
+        table, inputs, steps, idx, updatable, fingerprints, initial_probes
     )
 
     placed = where_no_broadcast(found, idx, inserted_idx)
@@ -276,8 +275,9 @@ def _parallel_insert_resolved_jit(
         index=jnp.where(filled, slots.bucket.index, slots.initial_bucket),
         slot_index=jnp.where(filled, slots.bucket.slot_index, SLOT_IDX_DTYPE(0)),
     )
+    probes = jnp.where(filled, slots.probes, SIZE_DTYPE(0))
     updated, inserted, present, placed = _commit_resolved_slots(
-        table, inputs, idx, slots.found | ~filled, filled, slots.step, slots.fingerprint
+        table, inputs, idx, slots.found | ~filled, filled, slots.step, slots.fingerprint, probes
     )
     flat = placed.index * SIZE_DTYPE(table.bucket_size) + placed.slot_index
     # The unique insertion contract maps masked lanes to the first representative.
@@ -313,7 +313,14 @@ def _hashtable_parallel_insert_jit(
 
         slots = _resolve_slots(table, inputs, local_probe, filled_mask, unique_filled=unique_filled)
         updated_table, inserted, present, placed = _commit_resolved_slots(
-            table, inputs, slots.bucket, slots.found, unique_filled, slots.step, slots.fingerprint
+            table,
+            inputs,
+            slots.bucket,
+            slots.found,
+            unique_filled,
+            slots.step,
+            slots.fingerprint,
+            slots.probes,
         )
         indices = placed.index[representative_indices] * SIZE_DTYPE(table.bucket_size)
         indices += placed.slot_index[representative_indices]

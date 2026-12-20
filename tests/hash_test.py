@@ -827,3 +827,153 @@ def test_hashtable_rejects_narrowing_after_x64_mode_change():
             table.insert(keys[0])
     with jax.enable_x64():
         assert jnp.array_equal(table[idx], keys)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "bucket_size", "max_probes", "multiplier"),
+    [
+        (16, 2, 2, 1),
+        (16, 2, 4, 1),
+        (16, 4, 4, 2),
+        (16, 4, 8, 2),
+    ],
+)
+def test_hashtable_max_probes_enforced_without_phantom_keys_or_duplicates(
+    capacity, bucket_size, max_probes, multiplier
+):
+    # Author: tinker495. Regression test for EC3: enforce strict max_probes across
+    # single-item insert, parallel_insert, and parallel_insert_resolved so keys
+    # never land past lookup's probe limit (no phantom keys, no duplicate re-inserts).
+    n_keys = 128
+    all_keys = jnp.arange(1, n_keys + 1, dtype=jnp.uint32)
+
+    # 1. Single-item insert vs Python set oracle.
+    single_tbl = HashTable.build(
+        jax.ShapeDtypeStruct((), jnp.uint32),
+        seed=17,
+        capacity=capacity,
+        bucket_size=bucket_size,
+        hash_size_multiplier=multiplier,
+        max_probes=max_probes,
+    )
+    single_ref: set[int] = set()
+    for val in all_keys.tolist():
+        key = jnp.uint32(val)
+        single_tbl, inserted, ins_idx = single_tbl.insert(key)
+        lu_idx, found = single_tbl.lookup(key)
+        if bool(inserted):
+            assert val not in single_ref
+            single_ref.add(val)
+            assert bool(found), f"Phantom key {val} inserted past max_probes={max_probes}"
+            assert int(lu_idx.index) == int(ins_idx.index)
+            assert int(single_tbl[lu_idx]) == val
+        else:
+            assert bool(found) == (val in single_ref)
+    assert int(single_tbl.size) == len(single_ref)
+    # Re-inserting every recorded key must never produce duplicates.
+    for val in sorted(single_ref):
+        key = jnp.uint32(val)
+        single_tbl, inserted_again, _ = single_tbl.insert(key)
+        assert not bool(inserted_again)
+        _, still_found = single_tbl.lookup(key)
+        assert bool(still_found)
+    assert int(single_tbl.size) == len(single_ref)
+
+    # 2. Parallel insert in overlapping waves vs Python set oracle.
+    par_tbl = HashTable.build(
+        jax.ShapeDtypeStruct((), jnp.uint32),
+        seed=17,
+        capacity=capacity,
+        bucket_size=bucket_size,
+        hash_size_multiplier=multiplier,
+        max_probes=max_probes,
+    )
+    par_ref: set[int] = set()
+    for start in range(0, n_keys, 16):
+        wave = all_keys[start : start + 16]
+        par_tbl, inserted, present, ins_idx = par_tbl.parallel_insert(wave)
+        lu_idx, found = par_tbl.lookup_parallel(wave)
+        for i, val in enumerate(wave.tolist()):
+            if bool(inserted[i]):
+                assert val not in par_ref
+                par_ref.add(val)
+                assert bool(present[i])
+            if bool(present[i]):
+                assert bool(found[i]), (
+                    f"Phantom key {val} marked present past max_probes={max_probes}"
+                )
+                assert int(lu_idx.index[i]) == int(ins_idx.index[i])
+                assert int(par_tbl[lu_idx[i]]) == val
+                assert val in par_ref
+            else:
+                assert val not in par_ref
+                assert not bool(found[i])
+        assert int(par_tbl.size) == len(par_ref)
+
+    # Re-inserting all recorded keys in parallel must insert 0 duplicates.
+    if par_ref:
+        present_keys = jnp.asarray(sorted(par_ref), dtype=jnp.uint32)
+        par_tbl, dup_ins, dup_pres, _ = par_tbl.parallel_insert(present_keys)
+        assert not bool(jnp.any(dup_ins))
+        assert bool(jnp.all(dup_pres))
+        assert int(par_tbl.size) == len(par_ref)
+
+    # 3. resolve_parallel + parallel_insert_resolved across waves.
+    res_tbl = HashTable.build(
+        jax.ShapeDtypeStruct((), jnp.uint32),
+        seed=17,
+        capacity=capacity,
+        bucket_size=bucket_size,
+        hash_size_multiplier=multiplier,
+        max_probes=max_probes,
+    )
+    res_ref: set[int] = set()
+    for start in range(0, n_keys, 16):
+        wave = all_keys[start : start + 16]
+        active = jnp.ones((16,), dtype=jnp.bool_)
+        _, _, slots = res_tbl.resolve_parallel(wave, active)
+        res_tbl, inserted, present, ins_idx = res_tbl.parallel_insert_resolved(wave, slots, active)
+        lu_idx, found = res_tbl.lookup_parallel(wave)
+        for i, val in enumerate(wave.tolist()):
+            if bool(inserted[i]):
+                assert val not in res_ref
+                res_ref.add(val)
+            if bool(present[i]):
+                assert bool(found[i])
+                assert int(lu_idx.index[i]) == int(ins_idx.index[i])
+                assert int(res_tbl[lu_idx[i]]) == val
+            else:
+                assert not bool(found[i])
+        assert int(res_tbl.size) == len(res_ref)
+
+
+def test_multidim_batched_hash_and_uint32ed_match_elementwise_oracle():
+    # Author: tinker495. Regression test for EC7: 2D/3D batched Xtructurable
+    # `.uint32ed`, `.hash()`, and `.hash_with_uint32ed()` must preserve leading
+    # batch axes and match elementwise scalar hashing.
+    for cls in (HashValueAB, OddBytesValue47):
+        batch2d = cls.random((3, 4), key=jax.random.PRNGKey(31))
+        scalar_lanes = batch2d[0, 0].uint32ed.shape[0]
+
+        u2d = batch2d.uint32ed
+        h2d = batch2d.hash(seed=9)
+        hw2d, uw2d = batch2d.hash_with_uint32ed(seed=9)
+
+        assert u2d.shape == (3, 4, scalar_lanes)
+        assert h2d.shape == (3, 4)
+        assert jnp.array_equal(hw2d, h2d)
+        assert jnp.array_equal(uw2d, u2d)
+
+        for a in range(3):
+            for b in range(4):
+                assert int(h2d[a, b]) == int(batch2d[a, b].hash(seed=9))
+                assert jnp.array_equal(u2d[a, b], batch2d[a, b].uint32ed)
+
+        batch3d = cls.random((2, 3, 2), key=jax.random.PRNGKey(37))
+        assert batch3d.hash(seed=5).shape == (2, 3, 2)
+        assert batch3d.uint32ed.shape == (2, 3, 2, scalar_lanes)
+        assert int(batch3d.hash(seed=5)[1, 2, 0]) == int(batch3d[1, 2, 0].hash(seed=5))
+
+        empty2d = cls.default((0, 4))
+        assert empty2d.hash(seed=5).shape == (0, 4)
+        assert empty2d.uint32ed.shape == (0, 4, scalar_lanes)

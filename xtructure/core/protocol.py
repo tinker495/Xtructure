@@ -16,9 +16,9 @@ from .display import MAX_PRINT_BATCH_SIZE, SHOW_BATCH_SIZE
 from .display.formatting import _custom_pretty_formatter
 from .hash import _h, _h_with_uint32ed, _uint32ed, tree_to_bytes
 from .indexing import _AtIndexer, _tuple_getter_values
-from .layout.bitpack import pack_field
+from .layout.bitpack import active_bits_word_mask, pack_field
 from .layout.instance_layout import get_instance_layout
-from .layout.types import AdapterFieldPlan, InstanceLayout
+from .layout.types import AdapterFieldPlan, AggregateStorage, InstanceLayout
 from .structuredtype import StructuredType
 
 
@@ -260,12 +260,14 @@ class Xtructurable(XtructurableBase):
 
     @classmethod
     def random(cls, shape: tuple[int, ...] = (), key: chex.PRNGKey | None = None) -> Self:
-        field_plans = cls._xtructure_state.type_layout.adapter_field_plans
+        type_layout = cls._xtructure_state.type_layout
+        field_plans = type_layout.adapter_field_plans
         if key is None:
             key = jax.random.PRNGKey(0)
 
         data = {}
         keys = jax.random.split(key, len(field_plans))
+        aggregate_layout = cls._aggregate_layout if issubclass(cls, AggregateStorage) else None
 
         for i, field_plan in enumerate(field_plans):
             field_key = keys[i]
@@ -281,6 +283,23 @@ class Xtructurable(XtructurableBase):
                 generated_bits = jax.random.bits(
                     field_key, shape=target_shape, dtype=field_plan.random_bits_dtype
                 )
+                packed_layout = type_layout.maybe_packed_field_layout_for(field_name)
+                if packed_layout is not None:
+                    mask = active_bits_word_mask(
+                        packed_layout.value_count * packed_layout.packed_bits,
+                        packed_layout.storage_intrinsic_shape,
+                        field_plan.random_bits_dtype,
+                    )
+                    if mask is not None:
+                        generated_bits = generated_bits & jnp.asarray(mask)
+                elif aggregate_layout is not None and field_name == "words":
+                    mask = active_bits_word_mask(
+                        aggregate_layout.total_bits,
+                        aggregate_layout.storage_intrinsic_shape,
+                        field_plan.random_bits_dtype,
+                    )
+                    if mask is not None:
+                        generated_bits = generated_bits & jnp.asarray(mask)
                 if field_plan.random_view_as_signed:
                     data[field_name] = generated_bits.view(field_plan.declared_dtype)
                 else:

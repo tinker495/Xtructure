@@ -78,3 +78,72 @@ def test_packed_field_unpacks_on_host_without_device_transfer():
 
     assert isinstance(host_values, np.ndarray)
     np.testing.assert_array_equal(host_values, np.asarray(raw))
+
+
+class OddPackedBits3(Xtructurable):
+    # 5 * 3 = 15 active bits inside 3 uint8 bytes (24 bits) -> 9 trailing bits.
+    codes: FieldDescriptor.packed_tensor(unpacked_dtype=jnp.uint8, shape=(5,), packed_bits=3)
+
+
+class PackedBits1Uint8(Xtructurable):
+    flags: FieldDescriptor.packed_tensor(unpacked_dtype=jnp.uint8, shape=(17,), packed_bits=1)
+
+
+class PackedBits1Uint32(Xtructurable):
+    flags: FieldDescriptor.packed_tensor(unpacked_dtype=jnp.uint32, shape=(9,), packed_bits=1)
+
+
+class OddAggregate6(Xtructurable, bitpack="aggregate"):
+    # 6 active bits in uint8 () -> 2 inactive high bits.
+    a: FieldDescriptor.tensor(dtype=jnp.uint8, shape=(2,), bits=3, fill_value=0)
+
+
+class OddAggregate40(Xtructurable, bitpack="aggregate"):
+    # 40 active bits in uint16 (3, 1) (48 bits) -> 8 inactive high bits.
+    a: FieldDescriptor.tensor(dtype=jnp.uint8, shape=(8,), bits=5, fill_value=0)
+
+
+def test_random_masks_inactive_trailing_bits_for_field_and_aggregate_bitpack():
+    # Author: tinker495. Regression test for EC9: Xtructurable.random() must zero
+    # inactive padding bits in packed fields and AggregateStorage so random states
+    # equal and hash identically to their canonical repacked counterparts.
+    for cls, field_name in (
+        (OddPackedBits3, "codes"),
+        (PackedBoolState, "flags"),
+        (WidePackedState, "values"),
+    ):
+        for shape in ((), (8,)):
+            rand_s = cls.random(shape=shape, key=jax.random.PRNGKey(123))
+            unpacked = getattr(rand_s, f"{field_name}_unpacked")
+            rebuilt = cls.from_unpacked(shape=shape, **{field_name: unpacked})
+            chex.assert_trees_all_equal(rand_s, rebuilt)
+            assert jnp.array_equal(rand_s.hash(), rebuilt.hash())
+
+    for agg_cls in (OddAggregate6, OddAggregate40):
+        for shape in ((), (8,)):
+            rand_p = agg_cls.Packed.random(shape=shape, key=jax.random.PRNGKey(456))
+            rebuilt_p = rand_p.as_original().packed
+            chex.assert_trees_all_equal(rand_p, rebuilt_p)
+            assert jnp.array_equal(rand_p.hash(), rebuilt_p.hash())
+
+
+def test_packed_bits_1_host_and_device_unpack_dtype_parity():
+    # Author: tinker495. Regression test for EC9: packed_bits=1 with non-bool
+    # unpacked_dtype must unpack to that declared dtype on both device and host.
+    for cls, expected_dtype, length in (
+        (PackedBoolState, jnp.bool_, 17),
+        (PackedBits1Uint8, jnp.uint8, 17),
+        (PackedBits1Uint32, jnp.uint32, 9),
+    ):
+        raw = jnp.asarray(
+            np.random.default_rng(7).integers(0, 2, size=length),
+            dtype=expected_dtype,
+        )
+        state = cls.from_unpacked(flags=raw)
+        device_unpacked = state.flags_unpacked
+        host_unpacked = jax.device_get(state).flags_unpacked
+
+        assert device_unpacked.dtype == jnp.dtype(expected_dtype)
+        assert host_unpacked.dtype == np.dtype(expected_dtype)
+        np.testing.assert_array_equal(np.asarray(device_unpacked), host_unpacked)
+        np.testing.assert_array_equal(host_unpacked, np.asarray(raw))

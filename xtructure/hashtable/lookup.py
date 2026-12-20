@@ -102,18 +102,23 @@ def _hashtable_lookup_internal(
         match_slot = jnp.where(found_fast, first_match_slot, match_fb)
 
         bucket_full = filled_limit_u32 == bucket_size_u32
-        should_stop = jnp.logical_or(new_found, jnp.logical_not(bucket_full))
+        can_advance_probes = jnp.logical_and(
+            max_probes_u32 > bucket_size_u32,
+            probes < max_probes_u32 - bucket_size_u32,
+        )
+        advance_bucket = jnp.logical_and(
+            ~new_found, jnp.logical_and(bucket_full, can_advance_probes)
+        )
 
         out_slot = jnp.where(new_found, match_slot, filled_limit_u32).astype(SLOT_IDX_DTYPE)
         next_bucket = (bucket_idx + probe_step) & mask
 
         updated_idx = BucketIdx(
-            index=jnp.where(should_stop, bucket_idx, next_bucket).astype(SIZE_DTYPE),
-            slot_index=jnp.where(should_stop, out_slot, SLOT_IDX_DTYPE(0)),
+            index=jnp.where(advance_bucket, next_bucket, bucket_idx).astype(SIZE_DTYPE),
+            slot_index=jnp.where(advance_bucket, SLOT_IDX_DTYPE(0), out_slot),
         )
 
-        probes = probes + bucket_size_u32
-        probes = jnp.where(should_stop, max_probes_u32, probes)
+        probes = jnp.where(advance_bucket, probes + bucket_size_u32, max_probes_u32)
         return updated_idx, new_found, probes
 
     idx, found, _ = jax.lax.while_loop(_cond, _body, (idx, found, jnp.uint32(0)))
@@ -152,7 +157,7 @@ def _hashtable_lookup_parallel_internal(
     fingerprints: jax.Array,
     founds: jax.Array,
     active: jax.Array,
-) -> tuple[BucketIdx, jax.Array]:
+) -> tuple[BucketIdx, jax.Array, jax.Array]:
     bucket_size = int(table.bucket_size)
     max_probes_u32 = SIZE_DTYPE(int(table.max_probes))
     capacity = jnp.asarray(table._capacity, dtype=SIZE_DTYPE)
@@ -221,14 +226,19 @@ def _hashtable_lookup_parallel_internal(
         bucket_done = jnp.logical_and(step_active, ~retry_same_bucket)
 
         founds = jnp.logical_or(founds, found_fast)
-        probes = probes + bucket_done.astype(SIZE_DTYPE) * bucket_size_u32
 
         bucket_full = filled_limits == bucket_size_u32
-        under_limit_next = probes < max_probes_u32
+        can_advance_probes = jnp.logical_and(
+            max_probes_u32 > bucket_size_u32,
+            probes < max_probes_u32 - bucket_size_u32,
+        )
         advance_bucket = jnp.logical_and(
             bucket_done,
-            jnp.logical_and(~found_fast, jnp.logical_and(bucket_full, under_limit_next)),
+            jnp.logical_and(~found_fast, jnp.logical_and(bucket_full, can_advance_probes)),
         )
+        # Charge probes only when advancing past a full bucket so the returned
+        # count records exact probes already spent before the terminal bucket.
+        probes = jnp.where(advance_bucket, probes + bucket_size_u32, probes)
 
         next_bucket_indices = (bucket_indices + probe_steps) & mask
         new_bucket_indices = jnp.where(advance_bucket, next_bucket_indices, bucket_indices)
@@ -256,8 +266,12 @@ def _hashtable_lookup_parallel_internal(
     val = (bucket_indices, out_slots, founds, probes, active, cur_slot)
     for _ in range(_PROLOGUE_PROBE_ROUNDS):
         val = _body(val)
-    bucket_indices, out_slots, founds, _, _, _ = jax.lax.while_loop(_cond, _body, val)
-    return BucketIdx(index=bucket_indices, slot_index=out_slots.astype(SLOT_IDX_DTYPE)), founds
+    bucket_indices, out_slots, founds, probes, _, _ = jax.lax.while_loop(_cond, _body, val)
+    return (
+        BucketIdx(index=bucket_indices, slot_index=out_slots.astype(SLOT_IDX_DTYPE)),
+        founds,
+        probes,
+    )
 
 
 def _empty_lookup_result(
@@ -296,16 +310,19 @@ def _resolve_slots(
     # Keep the bucket and slot separate: an exhausted miss can have slot == bucket_size.
     idx = BucketIdx(index=probe.index, slot_index=slot_index)
 
-    def _walk() -> tuple[BucketIdx, jax.Array]:
+    def _walk() -> tuple[BucketIdx, jax.Array, jax.Array]:
         return _hashtable_lookup_parallel_internal(
             table, inputs, idx, probe.step, probe.fingerprint, initial_found, active
         )
 
     if unique_filled is None:
-        bucket, found = _walk()
+        bucket, found, probes = _walk()
     else:
-        bucket, found = jax.lax.cond(table.size == 0, lambda: (idx, initial_found), _walk)
-    return ResolvedHashSlots(probe.index, probe.step, probe.fingerprint, bucket, found)
+        zero_probes = jnp.zeros(probe.index.shape, dtype=SIZE_DTYPE)
+        bucket, found, probes = jax.lax.cond(
+            table.size == 0, lambda: (idx, initial_found, zero_probes), _walk
+        )
+    return ResolvedHashSlots(probe.index, probe.step, probe.fingerprint, bucket, found, probes)
 
 
 @jax.jit
