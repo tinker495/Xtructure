@@ -6,8 +6,7 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   dispatch:
@@ -15,18 +14,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Trigger downstream repositories
+      - name: Check GitHub App credentials
+        id: check-app-creds
         env:
-          DISPATCH_TOKEN: ${{ secrets.CROSS_REPO_DISPATCH_TOKEN }}
+          APP_ID: ${{ secrets.SYNC_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "SYNC_APP_ID or SYNC_APP_PRIVATE_KEY is not configured; skipping downstream dispatch."
+          fi
+
+      - name: Create GitHub App token
+        id: app-token
+        if: steps.check-app-creds.outputs.configured == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          owner: tinker495
+          repositories: |
+            PuXle
+            JAxtar
+          permission-contents: write
+
+      - name: Trigger downstream repositories
+        if: steps.check-app-creds.outputs.configured == 'true'
+        env:
+          DISPATCH_TOKEN: ${{ steps.app-token.outputs.token }}
           UPSTREAM_SHA: ${{ github.sha }}
         run: |
-          if [ -z "$DISPATCH_TOKEN" ]; then
-            echo "CROSS_REPO_DISPATCH_TOKEN is not configured; skipping downstream dispatch."
-            exit 0
-          fi
           for repo in tinker495/PuXle tinker495/JAxtar; do
             echo "Dispatching upstream-main-updated to $repo (sha=$UPSTREAM_SHA)"
-            curl -sfSL -X POST \
+            curl -sSL --fail-with-body -X POST \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer $DISPATCH_TOKEN" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
