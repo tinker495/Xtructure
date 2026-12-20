@@ -48,6 +48,7 @@ dev = [
     "xtructure[docs]",
     "pre-commit",
     "pytest>=7.0.0",
+    "pytest-timeout",
     "ruff>=0.15.0",
     "ty==1.2.0",
 ]
@@ -57,11 +58,13 @@ where = ["."]
 include = ["xtructure*", "xtructure_benchmarks*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "."]
+testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-v --tb=short"
+addopts = "-ra --tb=short --strict-markers"
 markers = [
-    "pallas_heap: hardware-specific BGPQ/Pallas heap stress tests; opt in with XTRUCTURE_RUN_PALLAS_HEAP_TESTS=1",
+    "slow: exhaustive or large-scale tests (run post-merge/nightly or explicitly)",
+    "gpu: tests requiring a physical CUDA GPU (run serially outside CPU PR CI)",
+    "multi_device: CPU multi-device tests requiring XLA_FLAGS=--xla_force_host_platform_device_count=4",
 ]
 
 [tool.ruff]

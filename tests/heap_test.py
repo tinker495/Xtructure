@@ -7,8 +7,10 @@ import pytest
 from tests.testdata import HeapValueABC
 from xtructure import BGPQ
 
+# Author: tinker495. Migrate hardware-specific BGPQ heap tests from the retired
+# `pallas_heap` marker to the standardized `gpu` marker for strict marker checks.
 pytestmark = [
-    pytest.mark.pallas_heap,
+    pytest.mark.gpu,
     pytest.mark.skipif(
         os.environ.get("XTRUCTURE_RUN_PALLAS_HEAP_TESTS") != "1",
         reason=(

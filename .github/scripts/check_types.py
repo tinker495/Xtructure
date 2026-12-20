@@ -4,12 +4,13 @@ import argparse
 import io
 import json
 import os
+import site
 import subprocess
 import sys
 import tarfile
 import tomllib
 from collections import Counter
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict
@@ -72,9 +73,51 @@ def check(root: Path, interpreter: Path) -> list[Diagnostic]:
     return diagnostics
 
 
-def target_interpreter(target: Path) -> Path:
+def _can_reuse_current_interpreter(root: Path, target: Path) -> bool:
+    lock_root = root / "uv.lock"
+    lock_target = target / "uv.lock"
+    if not (lock_root.is_file() and lock_target.is_file()):
+        return False
+    if lock_root.read_bytes() != lock_target.read_bytes():
+        return False
+    if (root / "pyproject.toml").read_bytes() != (target / "pyproject.toml").read_bytes():
+        return False
+    manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    project_name = manifest.get("project", {}).get("name")
+    if not isinstance(project_name, str) or not project_name:
+        return False
+    # Only reuse sys.executable when the project itself is not installed into
+    # site-packages (e.g. via editable `.pth`), so `ty` resolves `target`'s files.
+    try:
+        distribution(project_name)
+        return False
+    except PackageNotFoundError:
+        pass
+    resolved_root = str(root.resolve())
+    for site_dir in map(Path, site.getsitepackages()):
+        if not site_dir.is_dir():
+            continue
+        for pth in site_dir.glob("*.pth"):
+            if resolved_root in pth.read_text(encoding="utf-8", errors="ignore"):
+                return False
+    return True
+
+
+def target_interpreter(root: Path, target: Path) -> Path:
+    if _can_reuse_current_interpreter(root, target):
+        print("Target dependencies: reusing current interpreter (matching lockfile)", flush=True)
+        return Path(sys.executable)
     manifest = tomllib.loads((target / "pyproject.toml").read_text())
-    command = ["uv", "sync", "--quiet", "--project", str(target), "--python", sys.executable]
+    command = [
+        "uv",
+        "sync",
+        "--quiet",
+        "--project",
+        str(target),
+        "--python",
+        sys.executable,
+        "--no-install-project",
+    ]
     if (target / "uv.lock").is_file():
         command.append("--locked")
         print("Target dependencies: using the target revision's uv.lock", flush=True)
@@ -116,7 +159,7 @@ def main() -> int:
             source.extractall(target, filter="data")
         # Keep the checker/config fixed while loading each revision's dependencies.
         (target / "ty.toml").write_bytes((root / "ty.toml").read_bytes())
-        previous = check(target, target_interpreter(target))
+        previous = check(target, target_interpreter(root, target))
         current = check(root, Path(sys.executable))
     renamed = subprocess.check_output(
         ["git", "diff", "--name-status", "-z", "--find-renames", "--diff-filter=R", base, head],
