@@ -13,11 +13,8 @@ import jax.numpy as jnp
 from ..core.dtype_facts import SIZE_DTYPE
 from ..numpy import update_on_condition, where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
-from .hash_utils import (
-    _compute_unique_mask_from_uint32eds,
-    get_new_idx_byterized_batched,
-)
-from .lookup import _hashtable_lookup_bucket_jit, _hashtable_lookup_parallel_internal
+from .hash_utils import _compute_unique_mask_from_uint32eds
+from .lookup import _hashtable_lookup_bucket_jit, _resolve_probe, _resolve_slots
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 if TYPE_CHECKING:
@@ -298,16 +295,7 @@ def _hashtable_parallel_insert_jit(
     assume_unique: bool,
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
     def _process_insert(filled_mask: jax.Array):
-        local_probe = (
-            probe
-            if probe is not None
-            else get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
-        )
-        initial_idx = local_probe.index
-        steps = local_probe.step
-        uint32eds = local_probe.uint32ed
-        fingerprints = local_probe.fingerprint
-
+        local_probe = _resolve_probe(table, inputs, probe)
         if assume_unique:
             unique_filled = filled_mask
             representative_indices = jnp.where(
@@ -317,31 +305,15 @@ def _hashtable_parallel_insert_jit(
             )
         else:
             unique_filled, representative_indices = _compute_unique_mask_from_uint32eds(
-                uint32eds=uint32eds,
+                uint32eds=local_probe.uint32ed,
                 filled=filled_mask,
                 unique_key=unique_key,
-                row_hash=fingerprints,
+                row_hash=local_probe.fingerprint,
             )
 
-        idx = BucketIdx(index=initial_idx, slot_index=jnp.zeros(batch_shape, dtype=SLOT_IDX_DTYPE))
-
-        initial_found = jnp.logical_not(unique_filled)
-        idx, found = jax.lax.cond(
-            table.size == 0,
-            lambda: (idx, initial_found),
-            lambda: _hashtable_lookup_parallel_internal(
-                table,
-                inputs,
-                idx,
-                steps,
-                fingerprints,
-                initial_found,
-                filled_mask,
-            ),
-        )
-
+        slots = _resolve_slots(table, inputs, local_probe, filled_mask, unique_filled=unique_filled)
         updated_table, inserted, present, placed = _commit_resolved_slots(
-            table, inputs, idx, found, unique_filled, steps, fingerprints
+            table, inputs, slots.bucket, slots.found, unique_filled, slots.step, slots.fingerprint
         )
         indices = placed.index[representative_indices] * SIZE_DTYPE(table.bucket_size)
         indices += placed.slot_index[representative_indices]

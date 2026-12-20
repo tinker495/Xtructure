@@ -269,25 +269,42 @@ def _empty_lookup_result(
     )
 
 
-def _resolve_probe(table: HashTable, inputs: Any, probe: HashTableProbe | None) -> HashTableProbe:
+def _resolve_probe(
+    table: HashTable, inputs: Any, probe: HashTableProbe | None = None
+) -> HashTableProbe:
     if probe is not None:
         return probe
     return get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
 
 
 def _resolve_slots(
-    table: HashTable, inputs: Any, probe: HashTableProbe, active: jax.Array
+    table: HashTable,
+    inputs: Any,
+    probe: HashTableProbe,
+    active: jax.Array,
+    *,
+    unique_filled: jax.Array | None = None,
 ) -> ResolvedHashSlots:
+    # Only lookup inherits the probe's sharding. Insertion starts with replicated slots.
+    if unique_filled is None:
+        slot_index = jnp.zeros_like(probe.index, dtype=SLOT_IDX_DTYPE)
+        initial_found = jnp.zeros_like(active)
+    else:
+        slot_index = jnp.zeros(probe.index.shape, dtype=SLOT_IDX_DTYPE)
+        initial_found = jnp.logical_not(unique_filled)
+
     # Keep the bucket and slot separate: an exhausted miss can have slot == bucket_size.
-    bucket, found = _hashtable_lookup_parallel_internal(
-        table,
-        inputs,
-        BucketIdx(index=probe.index, slot_index=jnp.zeros_like(probe.index, dtype=SLOT_IDX_DTYPE)),
-        probe.step,
-        probe.fingerprint,
-        jnp.zeros_like(active),
-        active,
-    )
+    idx = BucketIdx(index=probe.index, slot_index=slot_index)
+
+    def _walk() -> tuple[BucketIdx, jax.Array]:
+        return _hashtable_lookup_parallel_internal(
+            table, inputs, idx, probe.step, probe.fingerprint, initial_found, active
+        )
+
+    if unique_filled is None:
+        bucket, found = _walk()
+    else:
+        bucket, found = jax.lax.cond(table.size == 0, lambda: (idx, initial_found), _walk)
     return ResolvedHashSlots(probe.index, probe.step, probe.fingerprint, bucket, found)
 
 
@@ -295,8 +312,7 @@ def _resolve_slots(
 def _resolve_parallel_jit(
     table: HashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
-    local_probe = get_new_idx_byterized_batched(inputs, table._capacity, table.seed)
-    slots = _resolve_slots(table, inputs, local_probe, filled)
+    slots = _resolve_slots(table, inputs, _resolve_probe(table, inputs), filled)
     flat = slots.bucket.index * SIZE_DTYPE(table.bucket_size) + slots.bucket.slot_index
     return HashIdx(index=jnp.where(filled, flat, SIZE_DTYPE(0))), slots.found, slots
 
