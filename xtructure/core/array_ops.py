@@ -11,6 +11,14 @@ from jax.typing import ArrayLike
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
 
 
+def _widen_narrow_index(arr: jax.Array) -> jax.Array:
+    """Widen narrow (<32-bit) integer indices while preserving signedness."""
+    if arr.dtype.itemsize >= 4:
+        return arr
+    target_dtype = jnp.uint32 if jnp.issubdtype(arr.dtype, jnp.unsignedinteger) else jnp.int32
+    return arr.astype(target_dtype)
+
+
 def _resolve_update_indices(
     batch_shape: tuple[int, ...],
     indices: Union[ArrayLike, tuple[ArrayLike, ...]],
@@ -19,11 +27,23 @@ def _resolve_update_indices(
     unique_indices: bool = False,
 ) -> jax.Array | None:
     """Resolve first-True-wins scatter indices once for a shared ``batch_shape``."""
+    in_bounds: jax.Array | None = None
     if isinstance(indices, tuple):
         if not indices:
             raise ValueError("`indices` tuple must be non-empty.")
         flat_batch_size = int(np.prod(batch_shape))
-        raveled_indices = jnp.ravel_multi_index(indices, batch_shape, mode="clip")
+        coord_arrays: list[jax.Array] = []
+        bounds_mask: jax.Array | None = None
+        for axis_idx, dim in zip(indices, batch_shape, strict=True):
+            coord = _widen_narrow_index(jnp.asarray(axis_idx))
+            if jnp.issubdtype(coord.dtype, jnp.unsignedinteger):
+                axis_ok = coord < jnp.asarray(dim, dtype=coord.dtype)
+            else:
+                axis_ok = (coord >= 0) & (coord < jnp.asarray(dim, dtype=coord.dtype))
+            bounds_mask = axis_ok if bounds_mask is None else (bounds_mask & axis_ok)
+            coord_arrays.append(coord)
+        in_bounds = bounds_mask
+        raveled_indices = jnp.ravel_multi_index(tuple(coord_arrays), batch_shape, mode="clip")
     else:
         flat_batch_size = batch_shape[0]
         raveled_indices = jnp.asarray(indices)
@@ -33,7 +53,7 @@ def _resolve_update_indices(
     if num_updates == 0:
         return None
 
-    indices_array = jnp.reshape(raveled_indices, (num_updates,))
+    indices_array = _widen_narrow_index(jnp.reshape(raveled_indices, (num_updates,)))
     index_dtype = indices_array.dtype
     invalid_index = jnp.array(flat_batch_size, dtype=index_dtype)
     sentinel_value = jnp.array(num_updates, dtype=index_dtype)
@@ -41,6 +61,12 @@ def _resolve_update_indices(
         # JAX can narrow scatter indices for small tables. Drop wide invalid
         # keys before their low bits can alias a writable row.
         indices_array = jnp.minimum(indices_array, invalid_index)
+
+    if in_bounds is not None:
+        in_bounds_flat = jnp.reshape(in_bounds, (num_updates,))
+        condition_arr = _where_no_broadcast(
+            condition_arr, in_bounds_flat, jnp.zeros_like(in_bounds_flat)
+        )
 
     invalid_fill = jnp.full_like(indices_array, invalid_index)
     keys = _where_no_broadcast(condition_arr, indices_array, invalid_fill)

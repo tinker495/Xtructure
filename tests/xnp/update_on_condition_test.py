@@ -404,3 +404,68 @@ def test_update_on_condition_pytree_shared_resolution_and_values():
         xnp.update_on_condition((), indices, condition, 1.0)
     with pytest.raises(ValueError):
         xnp.update_on_condition(target, (), condition, 1.0)
+
+
+@pytest.mark.parametrize("unique_indices", [False, True])
+def test_update_on_condition_narrow_uint8_no_sentinel_wraparound(unique_indices):
+    # Author: tinker495. Regression test for EC13: at N=256 with uint8 indices,
+    # invalid_index=256 must not wrap to 0 and overwrite arr[0] when condition is False.
+    arr = jnp.arange(1, 257, dtype=jnp.int32)
+    indices = jnp.array([10, 20, 255], dtype=jnp.uint8)
+    condition = jnp.array([False, False, False], dtype=jnp.bool_)
+    values = jnp.array([999, 888, 777], dtype=jnp.int32)
+
+    out = xnp.update_on_condition(arr, indices, condition, values, unique_indices=unique_indices)
+    assert jnp.array_equal(out, arr)
+    assert int(out[0]) == 1
+
+    # All-256 updates with uint8 indices must not wrap sentinel_value=256 -> 0.
+    all_idx = jnp.arange(256, dtype=jnp.uint8)
+    all_cond = jnp.ones((256,), dtype=jnp.bool_)
+    all_vals = jnp.arange(1000, 1256, dtype=jnp.int32)
+    out_all = xnp.update_on_condition(
+        arr, all_idx, all_cond, all_vals, unique_indices=unique_indices
+    )
+    assert jnp.array_equal(out_all, all_vals)
+
+    # Signed int8 at N=128 must not wrap invalid_index=128 -> -128.
+    arr128 = jnp.arange(1, 129, dtype=jnp.int32)
+    out128 = xnp.update_on_condition(
+        arr128,
+        jnp.array([0, 5], dtype=jnp.int8),
+        jnp.array([False, False], dtype=jnp.bool_),
+        jnp.array([777, 888], dtype=jnp.int32),
+        unique_indices=unique_indices,
+    )
+    assert jnp.array_equal(out128, arr128)
+
+
+@pytest.mark.parametrize("unique_indices", [False, True])
+def test_update_on_condition_oob_tuple_coords_dropped_not_clipped(unique_indices):
+    # Author: tinker495. Regression test for EC13: out-of-bounds multi-dimensional
+    # tuple coordinates must be ignored (dropped) instead of mode="clip" writing
+    # onto live boundary cells or stealing first-True priority.
+    arr = jnp.arange(12, dtype=jnp.int32).reshape(3, 4)
+    rows = jnp.array([5, -1, 1, 2], dtype=jnp.int32)
+    cols = jnp.array([0, 2, 7, 1], dtype=jnp.int32)
+    condition = jnp.array([True, True, True, True], dtype=jnp.bool_)
+    values = jnp.array([100, 200, 300, 400], dtype=jnp.int32)
+
+    out = xnp.update_on_condition(
+        arr, (rows, cols), condition, values, unique_indices=unique_indices
+    )
+    expected = arr.at[2, 1].set(400)
+    assert jnp.array_equal(out, expected)
+
+    if not unique_indices:
+        # An OOB coordinate (5, 0) that previously clipped to (2, 0) must not steal
+        # first-True priority from a later valid update targeting (2, 0).
+        rows2 = jnp.array([5, 2], dtype=jnp.int32)
+        cols2 = jnp.array([0, 0], dtype=jnp.int32)
+        out2 = xnp.update_on_condition(
+            arr,
+            (rows2, cols2),
+            jnp.array([True, True], dtype=jnp.bool_),
+            jnp.array([999, 555], dtype=jnp.int32),
+        )
+        assert jnp.array_equal(out2, arr.at[2, 0].set(555))

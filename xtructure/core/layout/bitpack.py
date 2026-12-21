@@ -41,6 +41,7 @@ from .types import (
 )
 
 __all__ = [
+    "active_bits_word_mask",
     "default_unpack_dtype",
     "packed_num_bytes",
     "to_uint8",
@@ -55,6 +56,25 @@ __all__ = [
 
 def ceil_div(a: int, b: int) -> int:
     return int((a + b - 1) // b)
+
+
+def active_bits_word_mask(
+    total_bits: int, storage_shape: tuple[int, ...], dtype: Any
+) -> np.ndarray | None:
+    """Return a word mask preserving bits ``[0, total_bits)`` or ``None`` if all bits are active."""
+    word_dtype = np.dtype(dtype)
+    word_bits = word_dtype.itemsize * 8
+    words_len = int(np.prod(np.array(storage_shape, dtype=np.int64))) if storage_shape else 1
+    if total_bits >= words_len * word_bits:
+        return None
+    full_mask = (1 << word_bits) - 1
+    masks = [
+        full_mask
+        if (rem := total_bits - idx * word_bits) >= word_bits
+        else ((1 << rem) - 1 if rem > 0 else 0)
+        for idx in range(words_len)
+    ]
+    return np.asarray(masks, dtype=word_dtype).reshape(storage_shape)
 
 
 def default_unpack_dtype(bits: int) -> Any:
@@ -407,11 +427,8 @@ def _unpack_rows_device(
 
     def _unpack_row(row):
         out = from_uint8(row, target_shape=unpacked_shape, active_bits=packed_bits)
-        if packed_bits > 1:
-            try:
-                out = out.astype(unpacked_dtype)
-            except TypeError:
-                pass
+        if out.dtype != unpacked_dtype:
+            out = out.astype(unpacked_dtype)
         return out
 
     return jax.vmap(_unpack_row)(flat)

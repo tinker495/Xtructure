@@ -371,7 +371,8 @@ def read_item_at(
 ) -> Xtructurable:
     """Read one logical index in ``[0, live_size)`` (with negative wrap), else default."""
     if jnp.issubdtype(idx.dtype, jnp.unsignedinteger):
-        in_bounds = idx < live_size.astype(idx.dtype)
+        wide_dtype = jnp.promote_types(idx.dtype, jnp.uint32)
+        in_bounds = idx.astype(wide_dtype) < live_size.astype(wide_dtype)
         logical = jnp.where(in_bounds, idx.astype(jnp.int32), jnp.int32(0))
     else:
         wide = idx.astype(jnp.promote_types(idx.dtype, jnp.int32))

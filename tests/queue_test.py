@@ -273,3 +273,19 @@ def test_getitem_logical_bounds_and_negative_indexing():
         _ = q[1.5]
     with pytest.raises(ValueError):
         _ = q[jnp.array([0, 1])]
+
+
+def test_getitem_narrow_unsigned_index_above_255_live_size():
+    # Author: tinker495. Regression test for EC13: comparing uint8 index against
+    # live_size must widen rather than narrowing live_size to uint8 (300 -> 44, 256 -> 0).
+    for live_n in (256, 300):
+        q = Queue.build(max_size=300, value_class=PointU32x2)
+        items = PointU32x2(
+            x=jnp.arange(live_n, dtype=jnp.uint32),
+            y=jnp.arange(1000, 1000 + live_n, dtype=jnp.uint32),
+        )
+        q = q.enqueue(items)
+        for idx in (0, 50, 255):
+            got = q[jnp.uint8(idx)]
+            assert int(got.x) == idx
+            assert int(got.y) == 1000 + idx

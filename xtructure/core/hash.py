@@ -324,29 +324,45 @@ def hash_fast_uint32ed_batched(rows, seed=jnp.uint32(0)):
 # ---------------------------------------------------------------------------
 
 
+def _batched_uint32_rows(self) -> tuple[tuple[int, ...], jnp.ndarray]:
+    """Pack arbitrary-rank BATCHED instances into ``(flat_batch, lanes)`` uint32 rows."""
+    batch_shape = self.shape
+    if len(batch_shape) == 1:
+        return batch_shape, batched_tree_to_uint32_rows(self, batch_shape[0])
+    batch_ndim = len(batch_shape)
+    flat_batch = math.prod(batch_shape)
+    flat_leaves = [
+        jnp.asarray(leaf).reshape((flat_batch,) + jnp.asarray(leaf).shape[batch_ndim:])
+        for leaf in jax.tree.leaves(self)
+    ]
+    return batch_shape, batched_tree_to_uint32_rows(flat_leaves, flat_batch)
+
+
 def _uint32ed(self) -> jax.Array:
     """Polymorphic uint32 lanes dispatched by Instance Layout.
 
     SINGLE  -> 1-D ``(lanes,)`` via :func:`tree_to_uint32`.
-    BATCHED -> ``(batch, lanes)`` via :func:`batched_tree_to_uint32_rows`.
+    BATCHED -> ``(*batch_shape, lanes)`` via :func:`batched_tree_to_uint32_rows`.
     """
     st = self.structured_type
     if st is StructuredType.SINGLE:
         return tree_to_uint32(self)
-    return batched_tree_to_uint32_rows(self, self.shape[0])
+    batch_shape, rows = _batched_uint32_rows(self)
+    return rows if len(batch_shape) == 1 else rows.reshape(batch_shape + (rows.shape[1],))
 
 
 def _h(self, seed: int = 0) -> jax.Array:
     """Hash polymorphic by Instance Layout.
 
     SINGLE  -> scalar hash.
-    BATCHED -> ``(batch,)`` hash array via :func:`hash_fast_uint32ed_batched`.
+    BATCHED -> ``(*batch_shape,)`` hash array via :func:`hash_fast_uint32ed_batched`.
     """
     st = self.structured_type
     if st is StructuredType.SINGLE:
         return hash_fast_uint32ed(tree_to_uint32(self), seed)
-    rows = batched_tree_to_uint32_rows(self, self.shape[0])
-    return hash_fast_uint32ed_batched(rows, seed)
+    batch_shape, rows = _batched_uint32_rows(self)
+    hashed = hash_fast_uint32ed_batched(rows, seed)
+    return hashed if len(batch_shape) == 1 else hashed.reshape(batch_shape)
 
 
 def _h_with_uint32ed(self, seed: int = 0) -> tuple[jax.Array, jax.Array]:
@@ -359,5 +375,8 @@ def _h_with_uint32ed(self, seed: int = 0) -> tuple[jax.Array, jax.Array]:
     if st is StructuredType.SINGLE:
         u = tree_to_uint32(self)
         return hash_fast_uint32ed(u, seed), u
-    u = batched_tree_to_uint32_rows(self, self.shape[0])
-    return hash_fast_uint32ed_batched(u, seed), u
+    batch_shape, rows = _batched_uint32_rows(self)
+    hashed = hash_fast_uint32ed_batched(rows, seed)
+    if len(batch_shape) == 1:
+        return hashed, rows
+    return hashed.reshape(batch_shape), rows.reshape(batch_shape + (rows.shape[1],))

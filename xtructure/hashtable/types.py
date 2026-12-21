@@ -52,6 +52,7 @@ class ResolvedHashSlots(NamedTuple):
     fingerprint: jax.Array
     bucket: BucketIdx
     found: jax.Array
+    probes: jax.Array
 
     @classmethod
     def default(cls, shape: tuple[int, ...] = ()) -> "ResolvedHashSlots":
@@ -63,4 +64,5 @@ class ResolvedHashSlots(NamedTuple):
             fingerprint=jnp.zeros(shape, dtype=jnp.uint32),
             bucket=BucketIdx(index=zero_size, slot_index=jnp.zeros(shape, dtype=SLOT_IDX_DTYPE)),
             found=jnp.zeros(shape, dtype=jnp.bool_),
+            probes=zero_size,
         )
