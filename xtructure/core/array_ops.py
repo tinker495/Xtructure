@@ -11,6 +11,14 @@ from jax.typing import ArrayLike
 from xtructure.core.dtype_facts import DTypeKind, dtype_kind
 
 
+def _widen_narrow_index(arr: jax.Array) -> jax.Array:
+    """Widen narrow (<32-bit) integer indices while preserving signedness."""
+    if arr.dtype.itemsize >= 4:
+        return arr
+    target_dtype = jnp.uint32 if jnp.issubdtype(arr.dtype, jnp.unsignedinteger) else jnp.int32
+    return arr.astype(target_dtype)
+
+
 def _resolve_update_indices(
     batch_shape: tuple[int, ...],
     indices: Union[ArrayLike, tuple[ArrayLike, ...]],
@@ -27,9 +35,7 @@ def _resolve_update_indices(
         coord_arrays: list[jax.Array] = []
         bounds_mask: jax.Array | None = None
         for axis_idx, dim in zip(indices, batch_shape, strict=True):
-            coord = jnp.asarray(axis_idx)
-            if coord.dtype.itemsize < 4:
-                coord = coord.astype(jnp.int32)
+            coord = _widen_narrow_index(jnp.asarray(axis_idx))
             if jnp.issubdtype(coord.dtype, jnp.unsignedinteger):
                 axis_ok = coord < jnp.asarray(dim, dtype=coord.dtype)
             else:
@@ -47,11 +53,7 @@ def _resolve_update_indices(
     if num_updates == 0:
         return None
 
-    indices_array = jnp.reshape(raveled_indices, (num_updates,))
-    # Widen narrow integer indices (uint8/int8/uint16/int16) so sentinel values
-    # `flat_batch_size` and `num_updates` never overflow or wrap onto live slots.
-    if indices_array.dtype.itemsize < 4:
-        indices_array = indices_array.astype(jnp.int32)
+    indices_array = _widen_narrow_index(jnp.reshape(raveled_indices, (num_updates,)))
     index_dtype = indices_array.dtype
     invalid_index = jnp.array(flat_batch_size, dtype=index_dtype)
     sentinel_value = jnp.array(num_updates, dtype=index_dtype)

@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from xtructure import FieldDescriptor, Xtructurable
-from xtructure.core.layout.bitpack import packed_num_bytes
+from xtructure.core.layout.bitpack import packed_num_bytes, to_uint8
 
 
 class PackedState(Xtructurable):
@@ -147,3 +147,51 @@ def test_packed_bits_1_host_and_device_unpack_dtype_parity():
         assert host_unpacked.dtype == np.dtype(expected_dtype)
         np.testing.assert_array_equal(np.asarray(device_unpacked), host_unpacked)
         np.testing.assert_array_equal(host_unpacked, np.asarray(raw))
+
+
+class PackedBoolUint16Storage17(Xtructurable):
+    # 17 active bits in (3,) uint16 byte-stream -> masks [255, 255, 1] in uint16.
+    flags: FieldDescriptor.packed_tensor(
+        storage_dtype=jnp.uint16,
+        unpacked_dtype=jnp.bool_,
+        shape=(17,),
+        packed_bits=1,
+    )
+
+
+class PackedBoolUint16Storage16(Xtructurable):
+    # 16 active bits in (2,) uint16 byte-stream -> exact byte multiple, masks [255, 255].
+    flags: FieldDescriptor.packed_tensor(
+        storage_dtype=jnp.uint16,
+        unpacked_dtype=jnp.bool_,
+        shape=(16,),
+        packed_bits=1,
+    )
+
+
+def test_random_masks_byte_stream_for_wide_storage_dtype_packed_field():
+    # Author: tinker495. Regression test for packed fields with storage_dtype wider
+    # than uint8 (e.g. uint16): unpack_field reads each element as uint8, so
+    # Xtructurable.random() must mask using uint8 byte-stream width (keeping all
+    # logical bits including bits 9..16 active while zeroing upper storage bits >=8
+    # and trailing inactive bits).
+    for cls, num_bits, last_mask in (
+        (PackedBoolUint16Storage17, 17, 0x01),
+        (PackedBoolUint16Storage16, 16, 0xFF),
+    ):
+        rand_s = cls.random(shape=(64,), key=jax.random.PRNGKey(789))
+        assert rand_s.flags.dtype == jnp.uint16
+        assert jnp.all(rand_s.flags <= jnp.uint16(0xFF))
+        assert jnp.all((rand_s.flags[..., -1] & ~jnp.uint16(last_mask)) == 0)
+
+        unpacked = rand_s.flags_unpacked
+        assert unpacked.shape == (64, num_bits)
+        # Every logical bit position (including bits 9..16) must take both 0 and 1.
+        assert bool(jnp.all(jnp.any(unpacked, axis=0)))
+        assert bool(jnp.all(jnp.any(~unpacked, axis=0)))
+
+        # Canonical byte-stream repacking cast to uint16 must match bit-for-bit.
+        repacked = jax.vmap(lambda row: to_uint8(row, active_bits=1))(unpacked).astype(jnp.uint16)
+        rebuilt = cls(flags=repacked)
+        chex.assert_trees_all_equal(rand_s, rebuilt)
+        assert jnp.array_equal(rand_s.hash(), rebuilt.hash())

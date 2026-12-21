@@ -285,13 +285,21 @@ class Xtructurable(XtructurableBase):
                 )
                 packed_layout = type_layout.maybe_packed_field_layout_for(field_name)
                 if packed_layout is not None:
+                    # Packed fields store an 8-bit-per-element byte stream (unpack_field
+                    # reads each element as uint8), even when storage_dtype is wider.
                     mask = active_bits_word_mask(
                         packed_layout.value_count * packed_layout.packed_bits,
                         packed_layout.storage_intrinsic_shape,
-                        field_plan.random_bits_dtype,
+                        jnp.uint8,
                     )
                     if mask is not None:
-                        generated_bits = generated_bits & jnp.asarray(mask)
+                        generated_bits = generated_bits & jnp.asarray(
+                            mask, dtype=field_plan.random_bits_dtype
+                        )
+                    elif jnp.dtype(field_plan.random_bits_dtype).itemsize > 1:
+                        generated_bits = generated_bits & jnp.asarray(
+                            0xFF, dtype=field_plan.random_bits_dtype
+                        )
                 elif aggregate_layout is not None and field_name == "words":
                     mask = active_bits_word_mask(
                         aggregate_layout.total_bits,
