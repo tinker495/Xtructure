@@ -125,10 +125,11 @@ def test_same_state_insert_at_batch():
 
 
 @pytest.mark.slow
-@pytest.mark.gpu
 def test_large_hash_table():
-    # Author: tinker495. 10M-key insert/lookup stress test belongs in the GPU/slow
-    # lane rather than blocking per-PR CPU CI for ~55s per run.
+    # Author: tinker495. 10M-key insert/lookup stress test uses portable JAX ops
+    # (no GPU-only kernel), so mark it `slow` only: excluded from fast PR CPU CI
+    # (`not slow`) while still executed automatically by slow-tests.yml
+    # (`slow and not gpu`).
     count = int(1e7)
     batch = int(1e4)
     table: HashTable = HashTable.build(HashValueAB, 1, count)
