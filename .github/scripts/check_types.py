@@ -13,8 +13,33 @@ from collections import Counter
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict
+from typing import Any, TypedDict
 from urllib.parse import unquote, urlsplit
+
+_SYNC_ENV_OVERRIDES = frozenset(
+    {
+        "UV_ALL_EXTRAS",
+        "UV_ALL_GROUPS",
+        "UV_DEFAULT_GROUPS",
+        "UV_EXTRA",
+        "UV_FROZEN",
+        "UV_GROUP",
+        "UV_INEXACT",
+        "UV_LOCKED",
+        "UV_NO_DEFAULT_GROUPS",
+        "UV_NO_DEV",
+        "UV_NO_EDITABLE",
+        "UV_NO_GROUP",
+        "UV_NO_INSTALL_LOCAL",
+        "UV_NO_INSTALL_PACKAGE",
+        "UV_NO_INSTALL_PROJECT",
+        "UV_NO_INSTALL_WORKSPACE",
+        "UV_NO_SYNC",
+        "UV_ONLY_DEV",
+        "UV_ONLY_GROUP",
+        "VIRTUAL_ENV",
+    }
+)
 
 
 class Diagnostic(TypedDict):
@@ -73,7 +98,52 @@ def check(root: Path, interpreter: Path) -> list[Diagnostic]:
     return diagnostics
 
 
+def _uv_sync_env(env_dir: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _SYNC_ENV_OVERRIDES}
+    env["UV_PROJECT_ENVIRONMENT"] = str(env_dir)
+    return env
+
+
+def _uv_sync_command(target: Path, manifest: dict[str, Any], *, check_only: bool) -> list[str]:
+    command = [
+        "uv",
+        "sync",
+        "--quiet",
+        "--project",
+        str(target),
+        "--python",
+        sys.executable,
+        "--no-install-project",
+    ]
+    if check_only:
+        command.extend(["--check", "--locked", "--offline"])
+    elif (target / "uv.lock").is_file():
+        command.append("--locked")
+    if "dependency-groups" in manifest and "dev" in manifest["dependency-groups"]:
+        command.extend(["--no-default-groups", "--group", "dev"])
+    elif (
+        "project" in manifest
+        and "optional-dependencies" in manifest["project"]
+        and "dev" in manifest["project"]["optional-dependencies"]
+    ):
+        command.extend(["--extra", "dev"])
+    return command
+
+
 def _can_reuse_current_interpreter(root: Path, target: Path) -> bool:
+    if Path(sys.prefix).resolve() == Path(sys.base_prefix).resolve():
+        return False
+    pyvenv_cfg = Path(sys.prefix) / "pyvenv.cfg"
+    if not pyvenv_cfg.is_file():
+        return False
+    for line in pyvenv_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+        key, sep, value = line.partition("=")
+        if (
+            sep
+            and key.strip().lower() == "include-system-site-packages"
+            and value.strip().lower() == "true"
+        ):
+            return False
     lock_root = root / "uv.lock"
     lock_target = target / "uv.lock"
     if not (lock_root.is_file() and lock_target.is_file()):
@@ -82,8 +152,9 @@ def _can_reuse_current_interpreter(root: Path, target: Path) -> bool:
         return False
     if (root / "pyproject.toml").read_bytes() != (target / "pyproject.toml").read_bytes():
         return False
-    manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    project_name = manifest.get("project", {}).get("name")
+    manifest = tomllib.loads((target / "pyproject.toml").read_text(encoding="utf-8"))
+    project = manifest["project"] if "project" in manifest else {}
+    project_name = project["name"] if isinstance(project, dict) and "name" in project else None
     if not isinstance(project_name, str) or not project_name:
         return False
     # Only reuse sys.executable when the project itself is not installed into
@@ -100,40 +171,36 @@ def _can_reuse_current_interpreter(root: Path, target: Path) -> bool:
         for pth in site_dir.glob("*.pth"):
             if resolved_root in pth.read_text(encoding="utf-8", errors="ignore"):
                 return False
-    return True
+    # Verify the active venv's installed distributions (versions, origins, and
+    # VCS commit IDs, with no editable/local overrides) exactly match uv.lock.
+    try:
+        result = subprocess.run(
+            _uv_sync_command(target, manifest, check_only=True),
+            cwd=target,
+            env=_uv_sync_env(Path(sys.prefix)),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
 
 
 def target_interpreter(root: Path, target: Path) -> Path:
     if _can_reuse_current_interpreter(root, target):
         print("Target dependencies: reusing current interpreter (matching lockfile)", flush=True)
         return Path(sys.executable)
-    manifest = tomllib.loads((target / "pyproject.toml").read_text())
-    command = [
-        "uv",
-        "sync",
-        "--quiet",
-        "--project",
-        str(target),
-        "--python",
-        sys.executable,
-        "--no-install-project",
-    ]
+    manifest = tomllib.loads((target / "pyproject.toml").read_text(encoding="utf-8"))
+    command = _uv_sync_command(target, manifest, check_only=False)
     if (target / "uv.lock").is_file():
-        command.append("--locked")
         print("Target dependencies: using the target revision's uv.lock", flush=True)
     else:
         print("Target has no uv.lock; resolving its dependency declarations", flush=True)
-    if "dependency-groups" in manifest and "dev" in manifest["dependency-groups"]:
-        command.extend(["--no-default-groups", "--group", "dev"])
-    elif (
-        "optional-dependencies" in manifest["project"]
-        and "dev" in manifest["project"]["optional-dependencies"]
-    ):
-        command.extend(["--extra", "dev"])
     subprocess.run(
         command,
         cwd=target,
-        env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(target / ".venv")},
+        env=_uv_sync_env(target / ".venv"),
         check=True,
     )
     return target / ".venv" / "bin" / "python"
