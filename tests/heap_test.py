@@ -1,24 +1,9 @@
-import os
-
 import jax
 import jax.numpy as jnp
 import pytest
 
 from tests.testdata import HeapValueABC
 from xtructure import BGPQ
-
-# Author: tinker495. Migrate hardware-specific BGPQ heap tests from the retired
-# `pallas_heap` marker to the standardized `gpu` marker for strict marker checks.
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        os.environ.get("XTRUCTURE_RUN_PALLAS_HEAP_TESTS") != "1",
-        reason=(
-            "BGPQ heap tests exercise hardware-specific Pallas kernels; "
-            "set XTRUCTURE_RUN_PALLAS_HEAP_TESTS=1 to run this stress lane."
-        ),
-    ),
-]
 
 HEAP_STRESS_SIZES = [128, 256, 311, 512, 707, 395, 431, 42, 266, 524]
 
@@ -41,13 +26,18 @@ def heap_setup():
     return heap, batch_size, max_size, _key_gen
 
 
+@pytest.mark.gpu
+@pytest.mark.slow
 def test_heap_initialization(heap_setup):
+    # Author: tinker495. Allocates a 2e7-element heap; keep in the GPU/slow stress lane.
     heap, batch_size, max_size, _key_gen = heap_setup
     assert heap is not None
     assert heap.size == 0
     assert heap.batch_size == batch_size
 
 
+@pytest.mark.gpu
+@pytest.mark.slow
 @pytest.mark.parametrize("N", HEAP_STRESS_SIZES, ids=lambda n: f"N={n}")
 def test_heap_insert_and_delete_batch_size(heap_setup, N):
     heap, batch_size, max_size, _key_gen = heap_setup
@@ -120,6 +110,8 @@ def test_heap_insert_and_delete_batch_size(heap_setup, N):
     )
 
 
+@pytest.mark.gpu
+@pytest.mark.slow
 @pytest.mark.parametrize("N", HEAP_STRESS_SIZES, ids=lambda n: f"N={n}")
 def test_heap_insert_and_delete_random_size(heap_setup, N):
     heap, batch_size, max_size, _key_gen = heap_setup
@@ -196,6 +188,8 @@ def test_heap_insert_and_delete_random_size(heap_setup, N):
 
 def test_heap_overflow_eviction():
     """
+    Author: tinker495. Small batch_size=4, total_size=12 overflow-eviction check
+    runs in Tier 1 CPU CI to guard worst-key eviction invariants on every PR.
     Test that the heap correctly evicts the lowest priority elements (largest keys)
     when it is full, even if those elements are not on the default insertion path.
     """
