@@ -6,7 +6,6 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-import chex
 import jax
 import jax.numpy as jnp
 
@@ -290,7 +289,6 @@ def _hashtable_parallel_insert_jit(
     inputs: Any,
     batch_shape: tuple[int, ...],
     filled: jax.Array | None,
-    unique_key: chex.Array | None,
     probe: HashTableProbe | None,
     assume_unique: bool,
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
@@ -307,7 +305,6 @@ def _hashtable_parallel_insert_jit(
             unique_filled, representative_indices = _compute_unique_mask_from_uint32eds(
                 uint32eds=local_probe.uint32ed,
                 filled=filled_mask,
-                unique_key=unique_key,
                 row_hash=local_probe.fingerprint,
             )
 

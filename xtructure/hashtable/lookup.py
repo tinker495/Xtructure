@@ -357,7 +357,7 @@ def _lookup_parallel_from_probe(
         representative_indices = None
         if not assume_unique:
             active_mask, representative_indices = _unique_mask_from_group_ids(
-                _unique_groups_exact(probe.uint32ed, active_mask), active_mask, unique_key=None
+                _unique_groups_exact(probe.uint32ed, active_mask), active_mask
             )
 
         slots = _resolve_slots(table, inputs, probe, active_mask)

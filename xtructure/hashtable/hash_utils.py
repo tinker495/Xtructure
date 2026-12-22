@@ -12,7 +12,6 @@ from ..core import target_platform
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.hash import (
     batched_tree_to_uint32_rows,
-    canonical_float_bits,
     hash_fast_uint32ed,
     hash_fast_uint32ed_batched,
     tree_to_uint32,
@@ -64,35 +63,19 @@ def _mix_fingerprint(primary: jax.Array, secondary: jax.Array, length: jax.Array
 def _unique_mask_from_group_ids(
     inverse: jax.Array,
     filled: jax.Array,
-    unique_key: jax.typing.ArrayLike | None,
 ) -> tuple[jax.Array, jax.Array]:
     """Representative selection shared by the exact and fast dedup paths.
 
     ``inverse`` assigns one group id per batch row; rows in the same group are
-    duplicates. The representative is the lowest batch index in the group
-    (among minimum-``unique_key`` holders when a key is given).
+    duplicates. The representative is the lowest active batch index in the group.
     """
     batch_len = filled.shape[0]
     indices = jnp.arange(batch_len, dtype=jnp.int32)
 
-    if unique_key is not None:
-        costs = jnp.asarray(unique_key)
-        # An infinity sentinel rounds large integer costs to the same float.
-        upper = (
-            jnp.asarray(jnp.iinfo(costs.dtype).max, dtype=costs.dtype)
-            if jnp.issubdtype(costs.dtype, jnp.integer)
-            else jnp.inf
-        )
-        masked_key = jnp.where(filled, costs, upper)
-        min_keys = jnp.full_like(masked_key, upper).at[inverse].min(masked_key)
-        candidate_indices = jnp.where(
-            jnp.logical_and(filled, masked_key == min_keys[inverse]), indices, batch_len
-        )
-    else:
-        candidate_indices = jnp.where(filled, indices, batch_len)
-
     representative_per_group = (
-        jnp.full((batch_len,), batch_len, dtype=jnp.int32).at[inverse].min(candidate_indices)
+        jnp.full((batch_len,), batch_len, dtype=jnp.int32)
+        .at[inverse]
+        .min(jnp.where(filled, indices, batch_len))
     )
     representative_per_group = jnp.where(
         representative_per_group == batch_len, 0, representative_per_group
@@ -103,28 +86,6 @@ def _unique_mask_from_group_ids(
 
     unique_mask = jnp.logical_and(filled, indices == representative_indices)
     return unique_mask, representative_indices
-
-
-def _short_row_fp16_representatives(
-    inverse: jax.Array, filled: jax.Array, costs: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    batch_len = filled.shape[0]
-    indices = jnp.arange(batch_len, dtype=jnp.int32)
-    # One unsigned minimum elects both the lowest cost and the earliest row.
-    # Ascending IEEE order complements negative bits and flips positive sign bits.
-    bits = canonical_float_bits(costs)
-    sign = jnp.uint16(0x8000)
-    rank = bits ^ jnp.where((bits & sign) != 0, jnp.uint16(0xFFFF), sign)
-    candidate = (rank.astype(jnp.uint32) << jnp.uint32(16)) | indices.astype(jnp.uint32)
-    # A live NaN poisons the original group's minimum and returns row zero.
-    sentinel = jnp.uint32(0xFFFFFFFF)
-    candidate = jnp.where(filled, jnp.where(jnp.isnan(costs), jnp.uint32(0), candidate), sentinel)
-    winners = jnp.full((batch_len,), sentinel).at[inverse].min(candidate)
-    winner = winners[inverse]
-    representatives = jnp.where(
-        filled & (winner != sentinel), winner & jnp.uint32(0xFFFF), 0
-    ).astype(jnp.int32)
-    return filled & (indices == representatives), representatives
 
 
 def _unique_groups_exact(uint32eds: jax.Array, filled: jax.Array) -> jax.Array:
@@ -154,7 +115,6 @@ _UNIQUE_HASH_SEED = jnp.uint32(0xA5A5_A5A5)
 def _compute_unique_mask_from_uint32eds(
     uint32eds: jax.Array,
     filled: jax.Array,
-    unique_key: jax.typing.ArrayLike | None,
     row_hash: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Elect one representative per distinct active row for a non-empty 1D batch."""
@@ -179,12 +139,7 @@ def _compute_unique_mask_from_uint32eds(
         group_starts = jnp.concatenate([jnp.array([True]), changed])
         sorted_groups = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
         inverse = jnp.empty_like(indices).at[perm].set(sorted_groups)
-        # Wider rows use fingerprint verification with a different live-buffer footprint.
-        if unique_key is not None and batch_len <= 65536:
-            costs = jnp.asarray(unique_key)
-            if costs.dtype == jnp.float16:
-                return _short_row_fp16_representatives(inverse, filled, costs)
-        return _unique_mask_from_group_ids(inverse, filled, unique_key)
+        return _unique_mask_from_group_ids(inverse, filled)
 
     # Fast path: group by one 32-bit row hash (u32 keys sort ~L× cheaper than
     # the full-row lexsort), then verify each row equals its group's first
@@ -223,14 +178,12 @@ def _compute_unique_mask_from_uint32eds(
 
     # Smaller shapes lost the saved scans to branch overhead on the GPU gate.
     use_singleton_shortcut = (
-        unique_key is None
-        and (batch_len >= 8192 or (batch_len >= 4096 and word_count >= 8))
-        and target_platform() == "gpu"
-    )
+        batch_len >= 8192 or (batch_len >= 4096 and word_count >= 8)
+    ) and target_platform() == "gpu"
     if use_singleton_shortcut:
 
         def _grouped_result() -> tuple[jax.Array, jax.Array]:
-            return _unique_mask_from_group_ids(verified_group_ids(group_ids()), filled, None)
+            return _unique_mask_from_group_ids(verified_group_ids(group_ids()), filled)
 
         return jax.lax.cond(
             has_multi_filled_group,
@@ -239,7 +192,7 @@ def _compute_unique_mask_from_uint32eds(
         )
 
     inverse = jax.lax.cond(has_multi_filled_group, verified_group_ids, lambda ids: ids, group_ids())
-    return _unique_mask_from_group_ids(inverse, filled, unique_key)
+    return _unique_mask_from_group_ids(inverse, filled)
 
 
 def _modulus_reduce(value: jax.typing.ArrayLike, modulus: int) -> jax.Array:
