@@ -64,7 +64,8 @@ print(f"Single-item duplicate insert: inserted={bool(inserted_again)}")  # False
 - `table.size` counts live keys. Insertion returns a new table.
   Read a single key or a device batch with `table[idx]` using a `HashIdx`.
   For a host sequence of known slot IDs, `table.read_slots(ids)` returns a
-  tuple of keys in the requested order, preserving repeated slots.
+  tuple of keys in the requested order, preserving repeated slots. It raises
+  `IndexError` for an ID outside `[0, table.shape[0])`.
 
 ## Parallel operations
 

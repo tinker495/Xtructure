@@ -580,6 +580,19 @@ def test_hashtable_array_keys():
     assert jnp.array_equal(slots[1], jnp.array([3, 4], dtype=jnp.int32))
 
 
+def test_read_slots_rejects_ids_outside_the_table():
+    # Author: tinker495. Device gathers clip, so an invalid host slot used to read
+    # an empty key. A caller that walks parent slots would then rebuild a path
+    # through a state that was never stored. Single IDs and padded blocks take
+    # separate read paths, and 2**32 must not wrap to slot zero.
+    table = HashTable.build(jax.ShapeDtypeStruct((2,), jnp.int32), seed=11, capacity=64)
+    end = table.shape[0]
+    for slots in ([-1], [-1, 0], [end], [2**32]):
+        with pytest.raises(IndexError, match="Slots must be in"):
+            table.read_slots(slots)
+    assert len(table.read_slots([0, end - 1])) == 2
+
+
 def test_hashtable_mixed_pytree_probes_and_slots():
     # Author: tinker495. Both kinds of leaf must survive scalar and bulk insertion,
     # shared probes, resolved slot selection, and ordered host-side reads.

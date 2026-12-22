@@ -21,7 +21,6 @@ def _require_mosaic_cuda(dtype) -> None:
 def test_merge_mosaic_matches_xla_on_overlapping_ties_and_inf(block_size, dtype):
     # Author: tinker495. Differential check of SM80+ `merge_mosaic` against `_merge_xla`
     # across block sizes and dtypes with heavy key ties and +inf padding tails.
-    # Signed-zero/NaN total-order edge cases (EC11) are tracked separately in issue #214.
     _require_mosaic_cuda(dtype)
     from xtructure.bgpq._mosaic import merge_mosaic
 
@@ -48,7 +47,6 @@ def test_merge_mosaic_matches_xla_on_overlapping_ties_and_inf(block_size, dtype)
 def test_merge_mosaic_matches_xla_on_non_128_tails_disjoint_and_vmap(dtype):
     # Author: tinker495. Verify non-128 warpgroup tails, both disjoint fast paths
     # (left <= right and right < left), and vmapped tile indexing match `_merge_xla`.
-    # Signed-zero/NaN edge cases (EC11) are tracked separately in issue #214.
     _require_mosaic_cuda(dtype)
     from xtructure.bgpq._mosaic import merge_mosaic
 
@@ -85,3 +83,36 @@ def test_merge_mosaic_matches_xla_on_non_128_tails_disjoint_and_vmap(dtype):
     ref_bk, ref_bi = jax.jit(jax.vmap(_merge_xla))(batch_a, batch_b)
     assert jnp.array_equal(got_bk, ref_bk)
     assert jnp.array_equal(got_bi, ref_bi)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("block_size", [256, 512, 4096])
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32], ids=["float16", "float32"])
+def test_merge_mosaic_matches_xla_on_signed_zeros_and_nans(block_size, dtype):
+    # Author: tinker495. The kernel compares zeros as equal and places NaNs last.
+    # `_merge_xla` agrees only because `jax.lax.sort` normalizes both before it
+    # compares. A change to that normalization would make pop order depend on
+    # the backend, so compare source indices for mixed signs of zero and NaN.
+    _require_mosaic_cuda(dtype)
+    from xtructure.bgpq._mosaic import merge_mosaic
+
+    np_dtype = np.dtype(dtype)
+    quarter = block_size // 4
+
+    def run(seed: int) -> jax.Array:
+        rng = np.random.default_rng(seed)
+        zeros = np.where(rng.random(quarter) < 0.5, -0.0, 0.0)
+        positive = np.sort(rng.integers(1, 9, size=2 * quarter))
+        signs = np.where(rng.random(quarter - 8) < 0.5, -1.0, 1.0)
+        nans = np.copysign(np.nan, signs)
+        keys = np.concatenate([zeros, positive, np.full(8, np.inf), nans]).astype(np_dtype)
+        assert len(set(np.signbit(keys[:quarter]))) == 2
+        assert len(set(np.signbit(keys[-nans.size :]))) == 2
+        return jnp.asarray(keys)
+
+    a, b = run(1), run(2)
+    got_keys, got_idx = jax.jit(merge_mosaic)(a, b)
+    ref_keys, ref_idx = jax.jit(_merge_xla)(a, b)
+
+    assert jnp.array_equal(got_idx, ref_idx)
+    assert jnp.array_equal(got_keys, ref_keys, equal_nan=True)

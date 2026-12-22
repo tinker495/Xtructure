@@ -343,3 +343,24 @@ def test_pickle_restore_rejects_invalid_stored_fields():
     object.__setattr__(data, "val", jnp.array(1, dtype=jnp.float32))
     with pytest.raises(TypeError, match="expected dtype"):
         pickle.loads(pickle.dumps(data))
+
+
+def test_leafless_equality_is_defined_without_fields():
+    # Author: tinker495. A puzzle whose goal lives in the state has a SolveConfig
+    # without arrays. Comparing two of them crashed because the reduction over
+    # fields had no initial value. No field can differ, so instances of one
+    # type are equal, while an unrelated type still falls back to identity.
+    empty = LayoutEmpty()
+    nested = LayoutNestedEmptyAuto(empty=empty)
+    for value, same in (
+        (empty, LayoutEmpty()),
+        (nested, LayoutNestedEmptyAuto(empty=LayoutEmpty())),
+    ):
+        for equal, unequal in (
+            (value == same, value != same),
+            jax.jit(lambda a, b: (a == b, a != b))(value, same),
+        ):
+            assert equal.shape == unequal.shape == ()
+            assert bool(equal)
+            assert not bool(unequal)
+    assert not (empty == nested)

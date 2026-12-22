@@ -374,7 +374,7 @@ class Xtructurable(XtructurableBase):
         other.layout
 
         tree_equal = jax.tree_util.tree_map(lambda x, y: jnp.all(x == y), self, other)
-        return jax.tree_util.tree_reduce(jnp.logical_and, tree_equal)
+        return jax.tree_util.tree_reduce(jnp.logical_and, tree_equal, jnp.array(True))
 
     # Array inequality intentionally differs from object.__ne__'s bool annotation.
     def __ne__(self, other: Any) -> jax.Array | NotImplementedType:  # ty: ignore[incompatible-method-override]
@@ -384,7 +384,7 @@ class Xtructurable(XtructurableBase):
         other.layout
 
         tree_equal = jax.tree_util.tree_map(lambda x, y: jnp.any(x != y), self, other)
-        return jax.tree_util.tree_reduce(jnp.logical_or, tree_equal)
+        return jax.tree_util.tree_reduce(jnp.logical_or, tree_equal, jnp.array(False))
 
     def save(self, path: builtins.str, *, packed: builtins.bool = True) -> None:
         """Saves the instance to a .npz file."""

@@ -295,7 +295,8 @@ class HashTable:
     def read_slots(self, slots: Sequence[int] | np.ndarray) -> tuple[Any, ...]:
         """Read host slot IDs in order, returning individual device values.
 
-        Use this for a variable-length host sequence of known uint32 slots.
+        Use this for a variable-length host sequence of known slots. Raise
+        ``IndexError`` when a slot is outside ``[0, table.shape[0])``.
         Repeated slots are preserved. For a device batch use `table[HashIdx(...)]`.
         """
         ids = np.asarray(slots)
@@ -303,6 +304,9 @@ class HashTable:
             raise ValueError("Expected a one-dimensional sequence of integer slots")
         if not ids.size:
             return ()
+        # Device gathers clip, so an invalid slot would read as an empty key.
+        if ids.min() < 0 or ids.max() >= self.shape[0]:
+            raise IndexError(f"Slots must be in [0, {self.shape[0]}), got {ids.tolist()}")
         if ids.size == 1:
             return (self[HashIdx(index=SIZE_DTYPE(ids[0]))],)
 
