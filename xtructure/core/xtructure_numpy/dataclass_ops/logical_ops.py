@@ -198,7 +198,12 @@ def update_on_condition(
     *,
     unique_indices: bool = False,
 ) -> _TreeT:
-    """Conditionally update fields or PyTree leaves with one shared first-True-wins resolution."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): first-True-wins scatter.
+
+    Unlike raw ``arr.at[indices].set(...)``, this filters writes by ``condition``
+    and deterministically elects the first active writer once when ``indices``
+    collide across an ``Xtructurable``, array, or multi-payload PyTree.
+    """
     if isinstance(indices, tuple) and not indices:
         raise ValueError("`indices` tuple must be non-empty.")
     batch_rank = len(indices) if isinstance(indices, tuple) else 1
