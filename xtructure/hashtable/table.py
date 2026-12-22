@@ -253,12 +253,15 @@ class HashTable:
         self,
         inputs: Any,
         filled: chex.Array | bool | None = None,
-        unique_key: chex.Array | None = None,
         probe: HashTableProbe | None = None,
         *,
         assume_unique: bool = False,
     ) -> tuple["HashTable", jax.Array, jax.Array, HashIdx]:
         """Insert a batch of states in parallel.
+
+        The first active row represents each group of duplicates. To choose another
+        row, such as the cheapest, pass a ``numpy.unique_mask`` result as ``filled``
+        and set ``assume_unique=True``.
 
         When ``probe`` is supplied it must be the :class:`HashTableProbe` returned
         by :meth:`lookup_parallel_with_probe` for this exact batch and table; the
@@ -270,13 +273,6 @@ class HashTable:
         """
         shape = self._check_keys(inputs, batched=True, probe=probe)
         disabled, mask = _normalize_batch_mask(filled, shape)
-        if unique_key is not None:
-            if unique_key.shape != shape:
-                raise ValueError(
-                    f"unique_key shape {unique_key.shape} does not match batch shape {shape}"
-                )
-            if jax.dtypes.canonicalize_dtype(unique_key.dtype) != unique_key.dtype:
-                raise TypeError("64-bit unique_key priorities require JAX x64 mode.")
         if shape[0] == 0 or disabled:
             return _empty_insert_result(self, shape)
         return _hashtable_parallel_insert_jit(
@@ -284,7 +280,6 @@ class HashTable:
             inputs,
             shape,
             mask,
-            unique_key,
             probe,
             assume_unique,
         )

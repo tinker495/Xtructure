@@ -74,13 +74,20 @@ mask. It probes each distinct active key once and restores the result to
 each active duplicate. `lookup_parallel_with_probe` also returns a probe
 that can be reused with the same table and input batch.
 
-`parallel_insert(inputs, filled=None, unique_key=None, probe=None)` returns
+`parallel_insert(inputs, filled=None, probe=None)` returns
 the updated table, an inserted mask, a present mask, and slot indices.
 A boolean `filled` vector selects active rows. By default all rows are active.
-The lowest `unique_key` wins among duplicates, with ties going to the first
-active row. Integer priorities are compared in their original dtype. Enable
-JAX x64 before passing 64-bit priorities, even if the table keys are 32-bit.
-Without priorities, the first active row wins.
+The first active row wins among duplicates. To keep the cheapest row instead,
+select it before insertion:
+
+```python
+from xtructure import numpy as xnp
+
+unique = xnp.unique_mask(states, costs, active)
+table, inserted, present, idx = table.parallel_insert(states, unique, assume_unique=True)
+```
+
+Rows cleared by this mask do not receive the index of their representative.
 
 Only representatives set the masks. The inserted mask marks new entries
 and the present mask also includes entries already in the table. Active

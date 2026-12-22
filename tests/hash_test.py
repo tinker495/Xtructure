@@ -16,18 +16,16 @@ from xtructure.hashtable.hash_utils import (
 def test_dedupe_reused_hash_collision_falls_back_to_exact_rows():
     rows = jnp.array([[1, 2], [1, 2], [3, 4], [5, 6]], dtype=jnp.uint32)
     filled = jnp.ones((4,), dtype=jnp.bool_)
-    unique_key = jnp.array([2.0, 1.0, 0.0, 0.0], dtype=jnp.float32)
     colliding_hash = jnp.zeros((4,), dtype=jnp.uint32)
 
     unique, representatives = _compute_unique_mask_from_uint32eds(
         rows,
         filled,
-        unique_key,
         row_hash=colliding_hash,
     )
 
-    assert jnp.array_equal(unique, jnp.array([False, True, True, True]))
-    assert jnp.array_equal(representatives, jnp.array([1, 1, 2, 3]))
+    assert jnp.array_equal(unique, jnp.array([True, False, True, True]))
+    assert jnp.array_equal(representatives, jnp.array([0, 0, 2, 3]))
 
 
 def test_hash_table_lookup():
@@ -320,7 +318,6 @@ def test_parallel_insert_assume_unique_is_bit_identical():
     samples = HashValueAB.random((batch,), key=jax.random.PRNGKey(123))
     samples = samples.at[batch // 2 :].set(samples[: batch // 2])
     filled = jnp.ones((batch,), dtype=jnp.bool_)
-    unique_key = jax.random.uniform(jax.random.PRNGKey(124), (batch,))
 
     regular: HashTable = HashTable.build(HashValueAB, 13, int(1e5))
     fast: HashTable = HashTable.build(HashValueAB, 13, int(1e5))
@@ -328,17 +325,15 @@ def test_parallel_insert_assume_unique_is_bit_identical():
     unique, _ = _compute_unique_mask_from_uint32eds(
         probe.uint32ed,
         filled,
-        unique_key,
         row_hash=probe.fingerprint,
     )
 
     regular, inserted_regular, unique_regular, idx_regular = regular.parallel_insert(
-        samples, unique, unique_key, probe
+        samples, unique, probe
     )
     fast, inserted_fast, unique_fast, idx_fast = fast.parallel_insert(
         samples,
         unique,
-        unique_key,
         probe,
         assume_unique=True,
     )
@@ -424,7 +419,6 @@ def test_lookup_parallel_probe_reuse_and_assume_unique_are_bit_identical():
     unique, _ = _compute_unique_mask_from_uint32eds(
         probe.uint32ed,
         filled,
-        None,
         row_hash=probe.fingerprint,
     )
     idx_dedup_regular, found_dedup_regular = seed_table.lookup_parallel(
