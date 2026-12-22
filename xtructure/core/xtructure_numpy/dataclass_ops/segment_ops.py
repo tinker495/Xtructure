@@ -60,7 +60,11 @@ def segmented_scan(
     *,
     reverse: bool = False,
 ) -> _TreeT:
-    """Run an associative segmented prefix scan across a 1D-batched dataclass, array, or PyTree."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): O(log N) segmented scan.
+
+    Wraps ``jax.lax.associative_scan`` with a Blelloch head-flag operator so ``fn``
+    resets cleanly at segment boundaries for ``Xtructurable``, array, or PyTree payloads.
+    """
     seg_arr = jnp.asarray(segment_ids)
     if seg_arr.ndim != 1:
         raise ValueError(f"`segment_ids` must be 1D, got shape {seg_arr.shape}.")
@@ -88,7 +92,12 @@ def segmented_sort(
     descending: bool = False,
     stable: bool = True,
 ) -> tuple[jax.Array, _TreeT]:
-    """Sort a dataclass, array, or PyTree within segments using one permutation of ``keys``."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): in-segment sort.
+
+    Uses two-key ``jax.lax.sort`` on ``(segment_ids, keys)`` to sort ``Xtructurable``,
+    array, or multi-payload PyTree leaves once within each segment without mixing
+    elements across segment boundaries.
+    """
     keys_arr = jnp.asarray(keys)
     if keys_arr.ndim != 1:
         raise ValueError(f"`keys` must be 1D for segmented_sort, got shape {keys_arr.shape}.")
@@ -103,3 +112,72 @@ def segmented_sort(
         return sorted_keys, jax.tree_util.tree_unflatten(treedef, normalized_leaves)
     out_leaves = map_payload_leaves(normalized_leaves, lambda x: _gather_by_indices(x, perm, 0))
     return sorted_keys, jax.tree_util.tree_unflatten(treedef, out_leaves)
+
+
+def segment_sum(
+    data: _TreeT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _TreeT:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment sum.
+
+    Delegates to ``jax.ops.segment_sum`` across every SoA leaf of an ``Xtructurable``
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
+    """
+    return segment_reduce(
+        "sum",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+def segment_min(
+    data: _TreeT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _TreeT:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment min.
+
+    Delegates to ``jax.ops.segment_min`` across every SoA leaf of an ``Xtructurable``
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
+    """
+    return segment_reduce(
+        "min",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )
+
+
+def segment_max(
+    data: _TreeT,
+    segment_ids: ArrayLike,
+    num_segments: int,
+    *,
+    indices_are_sorted: bool = False,
+    bucket_size: int | None = None,
+) -> _TreeT:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): leaf-wise segment max.
+
+    Delegates to ``jax.ops.segment_max`` across every SoA leaf of an ``Xtructurable``
+    dataclass, array, or multi-payload PyTree, dropping out-of-bounds sentinel segment IDs.
+    """
+    return segment_reduce(
+        "max",
+        data,
+        segment_ids,
+        num_segments,
+        indices_are_sorted=indices_are_sorted,
+        bucket_size=bucket_size,
+    )

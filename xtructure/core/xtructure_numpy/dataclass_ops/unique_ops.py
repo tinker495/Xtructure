@@ -7,6 +7,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.typing import ArrayLike
 
 from ...array_ops import _compact_array_with_dst, _compact_positions
 from ...hash import batched_leaf_to_uint32_rows, canonical_float_bits
@@ -139,16 +140,21 @@ def _batch_length(val: Any, batch_len: int | None) -> int:
 
 def unique_mask(
     val: Any,
-    key: jax.Array | None = None,
-    filled: jax.Array | None = None,
+    key: ArrayLike | None = None,
+    filled: ArrayLike | None = None,
     key_fn: Callable[[Any], jax.Array] | None = None,
     batch_len: int | None = None,
     return_index: bool = False,
     return_inverse: bool = False,
     *,
     exact: bool = False,
-) -> jax.Array | tuple:
-    """Select one minimum-cost active row per group, breaking ties by input order.
+) -> Any:
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): priority-aware dedup mask.
+
+    Unlike ``jnp.unique``, this returns a fixed-shape boolean mask selecting one
+    representative per unique item (with optional ``key`` cost tie-breaking and
+    ``filled`` masking) so callers can deduplicate batches inside ``jax.jit``.
+    Pass ``exact=True`` to resolve hash collisions for wide array or PyTree rows.
 
     Narrow keys are sorted directly. Wide keys use a 128-bit hash by default
     or a 64-bit prefilter followed by exact refinement. Representative

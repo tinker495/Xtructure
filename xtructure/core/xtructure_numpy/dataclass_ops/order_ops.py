@@ -67,7 +67,13 @@ def compact(
     size: int | None = None,
     fill_value: Any = None,
 ) -> tuple[_TreeT, jax.Array]:
-    """Compact active rows of a 1D-batched dataclass, array, or PyTree and return ``(compacted, count)``."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): static stream compaction.
+
+    Unlike ``np.compress`` or boolean indexing, this returns ``(compacted, count)``
+    with a static output length (``N`` or ``size``) padded at the tail so it runs
+    inside ``jax.jit`` while preserving active element order across an
+    ``Xtructurable``, an array, or a multi-payload PyTree using a single prefix sum.
+    """
     mask_arr = jnp.asarray(mask, dtype=jnp.bool_)
     if mask_arr.ndim != 1:
         raise ValueError(f"`mask` must be 1D, got shape {mask_arr.shape}.")
@@ -119,7 +125,12 @@ def sort_by_key(
     descending: bool = False,
     stable: bool = True,
 ) -> tuple[jax.Array, _TreeT]:
-    """Sort all leaves of a dataclass, array, or PyTree using one permutation of ``keys``."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf key-value sort.
+
+    Extends ``jax.lax.sort_key_val`` across multi-leaf ``Xtructurable`` dataclasses,
+    arrays, or arbitrary multi-payload PyTrees via a single ``jax.lax.sort`` pass
+    returning sorted keys directly without re-gathering keys from the permutation.
+    """
     keys_arr = jnp.asarray(keys)
     if keys_arr.ndim < 1:
         raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
@@ -147,7 +158,13 @@ def topk(
     axis: int = -1,
     largest: bool = True,
 ) -> tuple[jax.Array, _TreeT]:
-    """Select the top ``k`` items of a dataclass, array, or PyTree along a batch axis."""
+    """Xtructure extension (no direct numpy/jax.numpy counterpart): multi-leaf top-k selection.
+
+    Extends ``jax.lax.top_k`` across multi-leaf ``Xtructurable`` dataclasses,
+    arrays, or arbitrary multi-payload PyTrees by extracting top-``k`` indices
+    along the batch ``axis`` once, supporting ``largest=False`` without
+    signed/unsigned inversion overflow.
+    """
     keys_arr = jnp.asarray(keys)
     if keys_arr.ndim < 1:
         raise ValueError(f"`keys` must be at least 1D, got shape {keys_arr.shape}.")
