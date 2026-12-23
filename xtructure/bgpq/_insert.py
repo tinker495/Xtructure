@@ -158,6 +158,11 @@ def merge_sort_split(
     return keys[:n], tree_slice(values, 0, n), keys[n:], tree_slice(values, n, 2 * n)
 
 
+def _row_depth(row: jax.Array) -> jax.Array:
+    """The bits after the leading one in row + 1 encode the path from the root."""
+    return (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(SIZE_DTYPE(row + 1))).astype(jnp.int32)
+
+
 @jax.jit
 def _next(current, target):
     # 0-indexed binary heap navigation via clz on 1-based indices.
@@ -275,9 +280,7 @@ def _bgpq_insert_heapify_internal(
             current, _, _, _ = sink(0, (current, last, block_key, block_val))
             return current
 
-        depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(last + SIZE_DTYPE(1))).astype(
-            jnp.int32
-        )
+        depth = _row_depth(last)
         first = jnp.where(last == 0, SIZE_DTYPE(0), _next(SIZE_DTYPE(0), last))
         current, _, _, _ = jax.lax.fori_loop(
             0, jnp.maximum(depth, 1), sink, (current, first, block_key, block_val)
@@ -505,8 +508,7 @@ def _insert_rows_wavefront(heap: Any, block_keys: jax.Array, block_vals: Any, n_
     last_active = jnp.max(jnp.where(active, jnp.arange(k, dtype=jnp.int32), -1))
     # Active destinations increase with lane. The last active lane starts last
     # and travels deepest, one level per step starting at depth one.
-    last_1based = last[-1] + SIZE_DTYPE(1)
-    depth = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(last_1based)).astype(jnp.int32)
+    depth = _row_depth(last[-1])
     steps = jnp.where(last_active >= 0, last_active + depth, 0)
     carry = (heap, keys, vals, _next(jnp.zeros((k,), SIZE_DTYPE), last), active)
     heap = jax.lax.fori_loop(0, steps, sink, carry)[0]
