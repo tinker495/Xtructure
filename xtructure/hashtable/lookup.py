@@ -24,6 +24,11 @@ if TYPE_CHECKING:
     from .table import HashTable
 
 
+def _can_probe_next(probes: jax.Array, max_probes: jax.Array, bucket_size: jax.Array) -> jax.Array:
+    # A wrapped uint32 difference must not make another bucket reachable.
+    return (max_probes > bucket_size) & (probes < max_probes - bucket_size)
+
+
 def _slot_matches(storage: Any, slot: jax.Array, key: Any) -> jax.Array:
     """Compare data-bearing leaves only after a fingerprint hit."""
     matches = jax.tree.map(lambda buf, query: jnp.all(buf[slot] == query), storage, key)
@@ -102,13 +107,8 @@ def _hashtable_lookup_internal(
         match_slot = jnp.where(found_fast, first_match_slot, match_fb)
 
         bucket_full = filled_limit_u32 == bucket_size_u32
-        can_advance_probes = jnp.logical_and(
-            max_probes_u32 > bucket_size_u32,
-            probes < max_probes_u32 - bucket_size_u32,
-        )
-        advance_bucket = jnp.logical_and(
-            ~new_found, jnp.logical_and(bucket_full, can_advance_probes)
-        )
+        can_advance = _can_probe_next(probes, max_probes_u32, bucket_size_u32)
+        advance_bucket = jnp.logical_and(~new_found, jnp.logical_and(bucket_full, can_advance))
 
         out_slot = jnp.where(new_found, match_slot, filled_limit_u32).astype(SLOT_IDX_DTYPE)
         next_bucket = (bucket_idx + probe_step) & mask
@@ -228,13 +228,10 @@ def _hashtable_lookup_parallel_internal(
         founds = jnp.logical_or(founds, found_fast)
 
         bucket_full = filled_limits == bucket_size_u32
-        can_advance_probes = jnp.logical_and(
-            max_probes_u32 > bucket_size_u32,
-            probes < max_probes_u32 - bucket_size_u32,
-        )
+        can_advance = _can_probe_next(probes, max_probes_u32, bucket_size_u32)
         advance_bucket = jnp.logical_and(
             bucket_done,
-            jnp.logical_and(~found_fast, jnp.logical_and(bucket_full, can_advance_probes)),
+            jnp.logical_and(~found_fast, jnp.logical_and(bucket_full, can_advance)),
         )
         # Charge probes only when advancing past a full bucket so the returned
         # count records exact probes already spent before the terminal bucket.

@@ -13,7 +13,7 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..numpy import update_on_condition, where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import _compute_unique_mask_from_uint32eds
-from .lookup import _hashtable_lookup_bucket_jit, _resolve_probe, _resolve_slots
+from .lookup import _can_probe_next, _hashtable_lookup_bucket_jit, _resolve_probe, _resolve_slots
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ def _allocate_bucket_slots(
     pending = jnp.asarray(updatable, dtype=jnp.bool_) & (probe_count < max_probes)
     accepted = pending & (initial_slots < bucket_size)
     slots = jnp.where(accepted, initial_slots, index.slot_index.astype(SIZE_DTYPE))
-    can_advance = (max_probes > bucket_size) & (probe_count < max_probes - bucket_size)
+    can_advance = _can_probe_next(probe_count, max_probes, bucket_size)
     overflow = pending & ~accepted & (initial_slots >= bucket_size) & can_advance
     buckets = jnp.where(overflow, (index.index + probe_steps) & capacity_mask, index.index)
     probe_count = jnp.where(overflow, probe_count + bucket_size, probe_count)
@@ -147,7 +147,7 @@ def _allocate_bucket_slots(
         slots = jnp.where(accepted, proposed, slots)
         assigned = assigned | accepted
 
-        can_advance = (max_probes > bucket_size) & (probe_count < max_probes - bucket_size)
+        can_advance = _can_probe_next(probe_count, max_probes, bucket_size)
         overflow = pending & ~accepted & (proposed >= bucket_size) & can_advance
         buckets = jnp.where(overflow, (buckets + probe_steps) & capacity_mask, buckets)
         probe_count = jnp.where(overflow, probe_count + bucket_size, probe_count)
