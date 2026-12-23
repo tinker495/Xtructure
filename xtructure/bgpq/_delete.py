@@ -8,7 +8,7 @@ import jax.numpy as jnp
 
 from ..core.dtype_facts import SIZE_DTYPE
 from ..core.pytree_ops import tree_cast_like, tree_index, tree_stack
-from ._insert import merge_sort_split
+from ._insert import _row_depth, merge_sort_split
 
 
 def _bgpq_delete_heapify_internal(heap: Any, empty: chex.Array):
@@ -147,11 +147,7 @@ def _sift_down(heap: Any, empty: chex.Array, static_levels: int | None):
         return var[0]
 
     # After removing the tail, heap_size is the last live zero-based row index.
-    live_rows = jnp.asarray(heap.heap_size + 1, dtype=SIZE_DTYPE)
-    levels = (jnp.iinfo(SIZE_DTYPE).bits - 1 - jax.lax.clz(live_rows)).astype(jnp.int32)
-    var = jax.lax.fori_loop(0, levels, lambda _, v: _round(v), var)
-    heap = var[0]
-    return heap
+    return jax.lax.fori_loop(0, _row_depth(heap.heap_size), lambda _, v: _round(v), var)[0]
 
 
 @jax.jit
