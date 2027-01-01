@@ -58,6 +58,10 @@ print(f"Single-item duplicate insert: inserted={bool(inserted_again)}")  # False
 - `capacity` is the requested number of keys. The table rounds the target
   bucket count up to a power of two and uses double hashing to probe full buckets.
   The default `bucket_size` is 8 and the allowed range is 1 through 255.
+  When `max_probes` is omitted, each operation probes at most
+  `min(bucket_count, 128) * bucket_size` slots (at most 128 buckets) so
+  saturated tables terminate in bounded time; pass an explicit `max_probes`
+  if a full-table scan is required.
 - `table.shape` is the flat slot geometry `((bucket_count + 1) * bucket_size,)`,
   including the padding bucket. It stays fixed as entries are inserted and
   excludes all key dimensions. Use it to allocate arrays indexed by slot.

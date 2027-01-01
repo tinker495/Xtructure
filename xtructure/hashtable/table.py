@@ -16,6 +16,7 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..core.hash import validate_hash_dtype
 from ..core.layout import get_type_layout
 from ..core.pytree_ops import ArraySpec, ItemSpec, parse_item_spec
+from .constants import DEFAULT_MAX_PROBE_BUCKETS
 from .hash_utils import _check_probe_matches_inputs, _normalize_batch_mask
 from .insert import (
     _empty_insert_result,
@@ -66,7 +67,10 @@ def _hashtable_build_jit(
 
     size = SIZE_DTYPE(0)
     if max_probes is None:
-        max_probes = _capacity * bucket_size
+        # Cap default double-hashing probe walks so saturated tables terminate in
+        # O(1) buckets instead of scanning the entire table. Small tables still
+        # probe every bucket; callers needing full-table scans pass max_probes.
+        max_probes = min(_capacity, DEFAULT_MAX_PROBE_BUCKETS) * bucket_size
 
     shape = ((_capacity + 1) * bucket_size,)
     bucket_fill_levels = jnp.zeros((_capacity + 1,), dtype=SIZE_DTYPE)
