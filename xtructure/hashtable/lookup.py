@@ -13,8 +13,7 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..core.pytree_ops import tree_index
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import (
-    _unique_groups_exact,
-    _unique_mask_from_group_ids,
+    _compute_unique_mask_from_uint32eds,
     get_new_idx_byterized,
     get_new_idx_byterized_batched,
 )
@@ -353,8 +352,8 @@ def _lookup_parallel_from_probe(
         active_mask = jnp.ones(batch_shape, dtype=jnp.bool_) if filled_mask is None else filled_mask
         representative_indices = None
         if not assume_unique:
-            active_mask, representative_indices = _unique_mask_from_group_ids(
-                _unique_groups_exact(probe.uint32ed, active_mask), active_mask
+            active_mask, representative_indices = _compute_unique_mask_from_uint32eds(
+                probe.uint32ed, active_mask, row_hash=probe.fingerprint
             )
 
         slots = _resolve_slots(table, inputs, probe, active_mask)
