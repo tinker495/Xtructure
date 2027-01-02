@@ -274,6 +274,150 @@ def _iceberg_probe_xla(
     return out_aid, found & active
 
 
+def _iceberg_probe(
+    table: "IcebergHashTable",
+    inputs: Any,
+    b1: jax.Array,
+    b2a: jax.Array,
+    b2b: jax.Array,
+    tag16: jax.Array,
+    active: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    from ._mosaic_iceberg import can_use_mosaic_iceberg, iceberg_probe_mosaic_cg
+
+    if can_use_mosaic_iceberg(table, inputs):
+        acap = int(table.capacity)
+        nl2 = int(table.num_l2_buckets)
+        msp = int(table.max_l2_spill)
+
+        def _cuda_p(l1t, l1s, l1o, l2t, l2s, l2o, t_tree, q_tree, qb1, qb2a, qb2b, qt, qa):
+            return iceberg_probe_mosaic_cg(
+                l1t,
+                l1s,
+                l1o,
+                l2t,
+                l2s,
+                l2o,
+                t_tree,
+                q_tree,
+                qb1,
+                qb2a,
+                qb2b,
+                qt,
+                qa,
+                arena_cap=acap,
+                num_l2_buckets=nl2,
+                max_l2_spill=msp,
+            )
+
+        def _xla_p(l1t, l1s, l1o, l2t, l2s, l2o, t_tree, q_tree, qb1, qb2a, qb2b, qt, qa):
+            t_local = replace(
+                table,
+                l1_tags=l1t,
+                l1_slots=l1s,
+                l1_ota=l1o,
+                l2_tags=l2t,
+                l2_slots=l2s,
+                l2_ota=l2o,
+                table=t_tree,
+            )
+            return _iceberg_probe_xla(t_local, q_tree, qb1, qb2a, qb2b, qt, qa)
+
+        return jax.lax.platform_dependent(
+            table.l1_tags,
+            table.l1_slots,
+            table.l1_ota,
+            table.l2_tags,
+            table.l2_slots,
+            table.l2_ota,
+            table.table,
+            inputs,
+            b1,
+            b2a,
+            b2b,
+            tag16,
+            active,
+            cuda=_cuda_p,
+            default=_xla_p,
+        )
+
+    return _iceberg_probe_xla(table, inputs, b1, b2a, b2b, tag16, active)
+
+
+def _try_iceberg_fused_probe(
+    table: "IcebergHashTable",
+    inputs: Any,
+    active: jax.Array,
+    *,
+    emit_hash_fields: bool,
+) -> tuple[jax.Array, ...] | None:
+    from ._mosaic_iceberg import (
+        can_use_fused_u32_hash,
+        can_use_mosaic_iceberg,
+        iceberg_fused_probe_mosaic_cg,
+    )
+
+    if not (can_use_mosaic_iceberg(table, inputs) and can_use_fused_u32_hash(inputs)):
+        return None
+
+    sd = int(table.seed)
+    acap = int(table.capacity)
+    nl1 = int(table.num_l1_buckets)
+    nl2 = int(table.num_l2_buckets)
+    msp = int(table.max_l2_spill)
+
+    def _cuda_fp(l1t, l1s, l1o, l2t, l2s, l2o, t_tree, q_tree, a_m):
+        return iceberg_fused_probe_mosaic_cg(
+            l1t,
+            l1s,
+            l1o,
+            l2t,
+            l2s,
+            l2o,
+            t_tree,
+            q_tree,
+            a_m,
+            seed=sd,
+            arena_cap=acap,
+            num_l1_buckets=nl1,
+            num_l2_buckets=nl2,
+            max_l2_spill=msp,
+            emit_hash_fields=emit_hash_fields,
+        )
+
+    def _xla_fp(l1t, l1s, l1o, l2t, l2s, l2o, t_tree, q_tree, a_m):
+        u32 = batched_tree_to_uint32_rows(q_tree)
+        b1, b2a, b2b, tag16, _ = _iceberg_hash_from_u32(u32, sd, nl1, nl2)
+        t_loc = replace(
+            table,
+            l1_tags=l1t,
+            l1_slots=l1s,
+            l1_ota=l1o,
+            l2_tags=l2t,
+            l2_slots=l2s,
+            l2_ota=l2o,
+            table=t_tree,
+        )
+        aid, fnd = _iceberg_probe_xla(t_loc, q_tree, b1, b2a, b2b, tag16, a_m)
+        if emit_hash_fields:
+            return aid, fnd, b1, b2a, b2b, tag16
+        return aid, fnd
+
+    return jax.lax.platform_dependent(
+        table.l1_tags,
+        table.l1_slots,
+        table.l1_ota,
+        table.l2_tags,
+        table.l2_slots,
+        table.l2_ota,
+        table.table,
+        inputs,
+        active,
+        cuda=_cuda_fp,
+        default=_xla_fp,
+    )
+
+
 def _iceberg_insert_xla(
     table: "IcebergHashTable",
     inputs: Any,
@@ -449,12 +593,124 @@ def _iceberg_insert_xla(
     return updated, out_idx, inserted
 
 
-@partial(jax.jit, static_argnums=(0, 1, 2, 3))
+def _iceberg_insert_commit(
+    table: "IcebergHashTable",
+    inputs: Any,
+    b1: jax.Array,
+    b2a: jax.Array,
+    b2b: jax.Array,
+    tag16: jax.Array,
+    updatable: jax.Array,
+) -> tuple["IcebergHashTable", jax.Array, jax.Array]:
+    from ._mosaic_iceberg import can_use_mosaic_iceberg_insert, iceberg_insert_mosaic
+
+    if can_use_mosaic_iceberg_insert(table, inputs):
+        acap = int(table.capacity)
+        nl2 = int(table.num_l2_buckets)
+        msp = int(table.max_l2_spill)
+
+        def _cuda_i(l1t, l1s, l1o, l2t, l2s, l2o, sz, t_tree, q_tree, qb1, qb2a, qb2b, qt, qu):
+            return iceberg_insert_mosaic(
+                l1t,
+                l1s,
+                l1o,
+                l2t,
+                l2s,
+                l2o,
+                sz,
+                t_tree,
+                q_tree,
+                qb1,
+                qb2a,
+                qb2b,
+                qt,
+                qu,
+                arena_cap=acap,
+                num_l2_buckets=nl2,
+                max_l2_spill=msp,
+            )
+
+        def _xla_i(l1t, l1s, l1o, l2t, l2s, l2o, sz, t_tree, q_tree, qb1, qb2a, qb2b, qt, qu):
+            t_loc = replace(
+                table,
+                l1_tags=l1t,
+                l1_slots=l1s,
+                l1_ota=l1o,
+                l2_tags=l2t,
+                l2_slots=l2s,
+                l2_ota=l2o,
+                size=sz,
+                table=t_tree,
+            )
+            upd_t, oidx, oins = _iceberg_insert_xla(t_loc, q_tree, qb1, qb2a, qb2b, qt, qu)
+            return (
+                upd_t.l1_tags,
+                upd_t.l1_slots,
+                upd_t.l1_ota,
+                upd_t.l2_tags,
+                upd_t.l2_slots,
+                upd_t.l2_ota,
+                upd_t.size,
+                upd_t.table,
+                oidx,
+                oins,
+            )
+
+        (
+            n_l1t,
+            n_l1s,
+            n_l1o,
+            n_l2t,
+            n_l2s,
+            n_l2o,
+            n_sz,
+            n_tree,
+            out_idx,
+            inserted,
+        ) = jax.lax.platform_dependent(
+            table.l1_tags,
+            table.l1_slots,
+            table.l1_ota,
+            table.l2_tags,
+            table.l2_slots,
+            table.l2_ota,
+            table.size,
+            table.table,
+            inputs,
+            b1,
+            b2a,
+            b2b,
+            tag16,
+            updatable,
+            cuda=_cuda_i,
+            default=_xla_i,
+        )
+        return (
+            replace(
+                table,
+                l1_tags=n_l1t,
+                l1_slots=n_l1s,
+                l1_ota=n_l1o,
+                l2_tags=n_l2t,
+                l2_slots=n_l2s,
+                l2_ota=n_l2o,
+                size=n_sz,
+                table=n_tree,
+            ),
+            out_idx,
+            inserted,
+        )
+
+    return _iceberg_insert_xla(table, inputs, b1, b2a, b2b, tag16, updatable)
+
+
+@partial(jax.jit, static_argnums=(0, 1, 2, 3, 4))
 def _iceberg_build_jit(
     key_spec: ItemSpec,
     seed: int,
     capacity: int,
     index_factor: float,
+    deterministic: bool,
 ) -> "IcebergHashTable":
     dtypes = []
     for spec in key_spec.leaves:
@@ -489,6 +745,7 @@ def _iceberg_build_jit(
         l2_ota=jnp.zeros((num_l2,), dtype=jnp.uint8),
         key_spec=key_spec,
         _requires_x64=any(dtype.itemsize == 8 for dtype in dtypes),
+        deterministic=deterministic,
     )
 
 
@@ -502,6 +759,7 @@ def _iceberg_build_jit(
         "max_l2_spill",
         "key_spec",
         "_requires_x64",
+        "deterministic",
     ),
 )
 class IcebergHashTable:
@@ -522,6 +780,7 @@ class IcebergHashTable:
     l2_ota: jax.Array
     key_spec: ItemSpec
     _requires_x64: bool
+    deterministic: bool = False
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -543,6 +802,7 @@ class IcebergHashTable:
         max_probes: int | None = None,
         *,
         index_factor: float = 1.25,
+        deterministic: bool = False,
     ) -> "IcebergHashTable":
         del bucket_size, max_probes
         if capacity < 1:
@@ -553,7 +813,7 @@ class IcebergHashTable:
         if eff_factor < 1.0:
             raise ValueError(f"IcebergHashTable index_factor must be >= 1.0, got {eff_factor}")
         key_spec = parse_item_spec(dataclass, op_name="IcebergHashTable.build")
-        return _iceberg_build_jit(key_spec, seed, capacity, eff_factor)
+        return _iceberg_build_jit(key_spec, seed, capacity, eff_factor, bool(deterministic))
 
     def _check_keys(self, keys: Any, *, batched: bool) -> tuple[int, ...]:
         if self._requires_x64 and not jax.config.x64_enabled:
@@ -834,15 +1094,19 @@ def _iceberg_lookup_parallel_jit(
     batch_shape = (jax.tree.leaves(inputs)[0].shape[0],)
 
     def _run(f_mask: jax.Array | None):
+        act = jnp.ones(batch_shape, dtype=jnp.bool_) if f_mask is None else f_mask
+        if assume_unique:
+            fused = _try_iceberg_fused_probe(table, inputs, act, emit_hash_fields=False)
+            if fused is not None:
+                return HashIdx(index=fused[0]), fused[1]
         uint32ed = batched_tree_to_uint32_rows(inputs)
         b1, b2a, b2b, tag16, h3 = _iceberg_hash_from_u32(
             uint32ed, table.seed, table.num_l1_buckets, table.num_l2_buckets
         )
-        act = jnp.ones(batch_shape, dtype=jnp.bool_) if f_mask is None else f_mask
         rep_idx = None
         if not assume_unique:
             act, rep_idx = _compute_unique_mask_from_uint32eds(uint32ed, act, row_hash=h3)
-        aid, found = _iceberg_probe_xla(table, inputs, b1, b2a, b2b, tag16, act)
+        aid, found = _iceberg_probe(table, inputs, b1, b2a, b2b, tag16, act)
         if rep_idx is not None:
             aid = aid[rep_idx]
             found = found[rep_idx]
@@ -869,11 +1133,19 @@ def _iceberg_lookup_parallel_jit(
 def _iceberg_resolve_parallel_jit(
     table: IcebergHashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, IcebergResolvedSlots]:
+    fused = _try_iceberg_fused_probe(table, inputs, filled, emit_hash_fields=True)
+    if fused is not None:
+        aid, found, b1, b2a, b2b, tag16 = fused
+        slots = IcebergResolvedSlots(
+            b1=b1, b2a=b2a, b2b=b2b, tag16=tag16, arena_idx=aid, found=found
+        )
+        return HashIdx(index=aid), found, slots
+
     uint32ed = batched_tree_to_uint32_rows(inputs)
     b1, b2a, b2b, tag16, _ = _iceberg_hash_from_u32(
         uint32ed, table.seed, table.num_l1_buckets, table.num_l2_buckets
     )
-    aid, found = _iceberg_probe_xla(table, inputs, b1, b2a, b2b, tag16, filled)
+    aid, found = _iceberg_probe(table, inputs, b1, b2a, b2b, tag16, filled)
     slots = IcebergResolvedSlots(b1=b1, b2a=b2a, b2b=b2b, tag16=tag16, arena_idx=aid, found=found)
     return HashIdx(index=jnp.where(filled, aid, SIZE_DTYPE(0))), found, slots
 
@@ -886,7 +1158,7 @@ def _iceberg_parallel_insert_resolved_jit(
     filled: jax.Array,
 ) -> tuple[IcebergHashTable, jax.Array, jax.Array, HashIdx]:
     updatable = filled & ~slots.found
-    updated, new_aid, inserted = _iceberg_insert_xla(
+    updated, new_aid, inserted = _iceberg_insert_commit(
         table, inputs, slots.b1, slots.b2a, slots.b2b, slots.tag16, updatable
     )
     present = filled & (slots.found | inserted)
@@ -904,14 +1176,18 @@ def _iceberg_parallel_insert_jit(
     assume_unique: bool,
 ) -> tuple[IcebergHashTable, jax.Array, jax.Array, HashIdx]:
     def _run(f_mask: jax.Array):
-        uint32ed = batched_tree_to_uint32_rows(inputs)
-        b1, b2a, b2b, tag16, h3 = _iceberg_hash_from_u32(
-            uint32ed, table.seed, table.num_l1_buckets, table.num_l2_buckets
-        )
         if assume_unique:
-            existing_aid, found = _iceberg_probe_xla(table, inputs, b1, b2a, b2b, tag16, f_mask)
+            fused = _try_iceberg_fused_probe(table, inputs, f_mask, emit_hash_fields=True)
+            if fused is not None:
+                existing_aid, found, b1, b2a, b2b, tag16 = fused
+            else:
+                uint32ed = batched_tree_to_uint32_rows(inputs)
+                b1, b2a, b2b, tag16, _ = _iceberg_hash_from_u32(
+                    uint32ed, table.seed, table.num_l1_buckets, table.num_l2_buckets
+                )
+                existing_aid, found = _iceberg_probe(table, inputs, b1, b2a, b2b, tag16, f_mask)
             updatable = f_mask & ~found
-            updated, new_aid, inserted = _iceberg_insert_xla(
+            updated, new_aid, inserted = _iceberg_insert_commit(
                 table, inputs, b1, b2a, b2b, tag16, updatable
             )
             present = f_mask & (found | inserted)
@@ -919,10 +1195,14 @@ def _iceberg_parallel_insert_jit(
             out = jnp.where(f_mask, placed, placed[:1])
             return updated, inserted, present, HashIdx(index=out)
 
+        uint32ed = batched_tree_to_uint32_rows(inputs)
+        b1, b2a, b2b, tag16, h3 = _iceberg_hash_from_u32(
+            uint32ed, table.seed, table.num_l1_buckets, table.num_l2_buckets
+        )
         unique_filled, rep_idx = _compute_unique_mask_from_uint32eds(uint32ed, f_mask, row_hash=h3)
-        existing_aid, found = _iceberg_probe_xla(table, inputs, b1, b2a, b2b, tag16, unique_filled)
+        existing_aid, found = _iceberg_probe(table, inputs, b1, b2a, b2b, tag16, unique_filled)
         updatable = unique_filled & ~found
-        updated, new_aid, inserted = _iceberg_insert_xla(
+        updated, new_aid, inserted = _iceberg_insert_commit(
             table, inputs, b1, b2a, b2b, tag16, updatable
         )
         present = unique_filled & (found | inserted)
