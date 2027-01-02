@@ -293,6 +293,72 @@ def _hashtable_parallel_insert_jit(
     assume_unique: bool,
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
     def _process_insert(filled_mask: jax.Array):
+        from ._mosaic_probe import can_use_fused_bucketed_cg, probe_bucketed_fused_cg
+
+        if assume_unique and probe is None and can_use_fused_bucketed_cg(table, inputs):
+            sd = int(table.seed)
+            cap = int(table._capacity)
+            bs = int(table.bucket_size)
+            mp = int(table.max_probes)
+
+            def _cuda_fp(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+                return probe_bucketed_fused_cg(
+                    fp_tbl,
+                    fill_tbl,
+                    t_tree,
+                    q_tree,
+                    act_m,
+                    seed=sd,
+                    capacity=cap,
+                    bucket_size=bs,
+                    max_probes=mp,
+                    emit_hash_fields=True,
+                )
+
+            def _xla_fp(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+                t_loc = replace(
+                    table, fingerprints=fp_tbl, bucket_fill_levels=fill_tbl, table=t_tree
+                )
+                sl = _resolve_slots(
+                    t_loc, q_tree, _resolve_probe(t_loc, q_tree), act_m, unique_filled=act_m
+                )
+                return (
+                    sl.bucket.index,
+                    sl.bucket.slot_index,
+                    sl.found,
+                    sl.probes,
+                    sl.initial_bucket,
+                    sl.step,
+                    sl.fingerprint,
+                )
+
+            ob, os_, of, op, _ib, st, fp = jax.lax.platform_dependent(
+                table.fingerprints,
+                table.bucket_fill_levels,
+                table.table,
+                inputs,
+                filled_mask,
+                cuda=_cuda_fp,
+                default=_xla_fp,
+            )
+            updated_table, inserted, present, placed = _commit_resolved_slots(
+                table,
+                inputs,
+                BucketIdx(index=ob, slot_index=os_),
+                of | ~filled_mask,
+                filled_mask,
+                st,
+                fp,
+                op,
+            )
+            flat = placed.index * SIZE_DTYPE(table.bucket_size) + placed.slot_index
+            return (
+                updated_table,
+                inserted,
+                present,
+                HashIdx(index=jnp.where(filled_mask, flat, flat[:1])),
+            )
+
         local_probe = _resolve_probe(table, inputs, probe)
         if assume_unique:
             unique_filled = filled_mask
