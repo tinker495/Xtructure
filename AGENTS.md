@@ -15,6 +15,29 @@ Run `python .github/scripts/check_seam_leaks.py` in the affected checkout before
 benchmarking or submitting the change. Before sign-off, apply the
 [ownership review](CODING_STANDARDS.md#cross-repository-ownership) to the final diff.
 
+## Design and PR Workflow
+
+- **Prototype on an experimental branch, then distill into clean `main` PRs:**
+  For exploratory, speculative, or multi-feature work (such as architectural
+  redesigns, cross-repository capabilities, or research benchmarks), implement
+  and validate the full working prototype on an experimental branch (for
+  example, `exp/<topic>`) off `origin/main` first, keeping local verification
+  scripts and logs in Git-excluded storage. Once the prototype's utility is
+  confirmed, push the `exp/<topic>` branch to `origin` as a reference snapshot
+  and open a GitHub triage issue cataloging each candidate capability, its
+  touched files, validation evidence, and caveats. Keep `main` free of bundled
+  or speculative changes: distill each validated capability iteratively onto its
+  own single-purpose branch off `origin/main` with focused verification,
+  documentation, and user-authorized tests (under
+  [Test Ownership and Change Permissions](#test-ownership-and-change-permissions)),
+  and land it through an independent PR. If the prototype does not demonstrate
+  durable value, record the negative result and do not open speculative `main`
+  PRs.
+- **Track multi-PR plans in GitHub issues, not repository Markdown:** Capture
+  multi-PR roadmaps, triage checklists, and architectural plans as a canonical
+  GitHub epic or triage issue linked to per-PR child issues rather than
+  committing standalone design or plan `.md` files to the repository.
+
 ## Test Ownership and Change Permissions
 
 - **Ownership & authorization:** Tests are user-owned executable product specifications. Agents may read and run them, but creating, modifying, deleting, moving, or regenerating any test or acceptance asset requires explicit user authorization for the affected scope and expected behavior; a feature, bug fix, refactor, or "make tests pass" request does not grant it.
