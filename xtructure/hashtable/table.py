@@ -37,7 +37,7 @@ from .lookup import (
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 
-@partial(jax.jit, static_argnums=(0, 1, 2, 3, 4, 5))
+@partial(jax.jit, static_argnums=(0, 1, 2, 3, 4, 5, 6))
 def _hashtable_build_jit(
     key_spec: ItemSpec,
     seed: int,
@@ -45,6 +45,7 @@ def _hashtable_build_jit(
     bucket_size: int,
     hash_size_multiplier: int,
     max_probes: int | None,
+    deterministic: bool,
 ) -> "HashTable":
     if not (1 <= bucket_size <= 255):
         raise ValueError(f"bucket_size must be in [1, 255], got {bucket_size}")
@@ -87,6 +88,7 @@ def _hashtable_build_jit(
         max_probes=int(max_probes),
         key_spec=key_spec,
         _requires_x64=any(dtype.itemsize == 8 for dtype in dtypes),
+        deterministic=deterministic,
     )
 
 
@@ -100,6 +102,7 @@ def _hashtable_build_jit(
         "max_probes",
         "key_spec",
         "_requires_x64",
+        "deterministic",
     ),
 )
 class HashTable:
@@ -120,6 +123,7 @@ class HashTable:
     max_probes: int
     key_spec: ItemSpec
     _requires_x64: bool
+    deterministic: bool = False
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -134,11 +138,25 @@ class HashTable:
         bucket_size: int = 8,
         hash_size_multiplier: int = 2,
         max_probes: int | None = None,
+        *,
+        deterministic: bool = False,
     ) -> "HashTable":
-        """Build a table for an Xtructurable class, ShapeDtypeStruct, or PyTree of both."""
+        """Build a table for an Xtructurable class, ShapeDtypeStruct, or PyTree of both.
+
+        By default (``deterministic=False``), SM80+ CUDA GPUs use zero-sort in-place atomic
+        slot claiming for ``parallel_insert`` (set-deterministic: identical key set and
+        masks, non-deterministic in-bucket slot ordering on concurrent collisions). Pass
+        ``deterministic=True`` to force bit-identical XLA slot assignment across runs.
+        """
         key_spec = parse_item_spec(dataclass, op_name="HashTable.build")
         return _hashtable_build_jit(
-            key_spec, seed, capacity, bucket_size, hash_size_multiplier, max_probes
+            key_spec,
+            seed,
+            capacity,
+            bucket_size,
+            hash_size_multiplier,
+            max_probes,
+            deterministic,
         )
 
     def _check_keys(

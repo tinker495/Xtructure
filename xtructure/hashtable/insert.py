@@ -198,6 +198,92 @@ def _hashtable_parallel_insert_internal(
     initial_probes: jax.Array,
 ) -> tuple[HashTable, BucketIdx, jax.Array]:
     updatable = jnp.logical_and(updatable, initial_probes < SIZE_DTYPE(table.max_probes))
+    from ._mosaic_insert import can_use_mosaic_insert_coupled, insert_bucketed_atomic
+
+    if can_use_mosaic_insert_coupled(table, inputs):
+        cap = int(table._capacity)
+        bsize = int(table.bucket_size)
+        mprobes = int(table.max_probes)
+
+        def _cuda_ins(fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, st_in, qfp_in, pr_in, upd_in):
+            return insert_bucketed_atomic(
+                fp_tbl,
+                fill_tbl,
+                tbl_tree,
+                inp_tree,
+                b_in,
+                st_in,
+                qfp_in,
+                pr_in,
+                upd_in,
+                capacity=cap,
+                bucket_size=bsize,
+                max_probes=mprobes,
+            )
+
+        def _xla_ins(fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, st_in, qfp_in, pr_in, upd_in):
+            tbl_arg = replace(
+                table,
+                fingerprints=fp_tbl,
+                bucket_fill_levels=fill_tbl,
+                table=tbl_tree,
+            )
+            tbl_out, out_bkt, out_succ = _hashtable_parallel_insert_internal_xla(
+                tbl_arg,
+                inp_tree,
+                st_in,
+                BucketIdx(index=b_in, slot_index=jnp.zeros_like(b_in, dtype=SLOT_IDX_DTYPE)),
+                upd_in,
+                qfp_in,
+                pr_in,
+            )
+            return (
+                tbl_out.fingerprints,
+                tbl_out.bucket_fill_levels,
+                tbl_out.table,
+                out_bkt.index,
+                out_bkt.slot_index,
+                out_succ,
+            )
+
+        new_fp, new_fill, new_tree, out_b, out_s, successful = jax.lax.platform_dependent(
+            table.fingerprints,
+            table.bucket_fill_levels,
+            table.table,
+            inputs,
+            index.index,
+            probe_steps,
+            fingerprints.astype(jnp.uint32),
+            initial_probes,
+            updatable,
+            cuda=_cuda_ins,
+            default=_xla_ins,
+        )
+        new_size = table.size + jnp.sum(successful, dtype=SIZE_DTYPE)
+        new_table = replace(
+            table,
+            table=new_tree,
+            fingerprints=new_fp,
+            bucket_fill_levels=new_fill,
+            size=new_size,
+        )
+        return new_table, BucketIdx(index=out_b, slot_index=out_s), successful
+
+    return _hashtable_parallel_insert_internal_xla(
+        table, inputs, probe_steps, index, updatable, fingerprints, initial_probes
+    )
+
+
+def _hashtable_parallel_insert_internal_xla(
+    table: HashTable,
+    inputs: Any,
+    probe_steps: jax.Array,
+    index: BucketIdx,
+    updatable: jax.Array,
+    fingerprints: jax.Array,
+    initial_probes: jax.Array,
+) -> tuple[HashTable, BucketIdx, jax.Array]:
+    updatable = jnp.logical_and(updatable, initial_probes < SIZE_DTYPE(table.max_probes))
     initial_slots, all_fit = _allocate_initial_bucket_slots(table, index, updatable)
     index, pending = jax.lax.cond(
         all_fit,

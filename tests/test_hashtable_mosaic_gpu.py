@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -108,18 +110,12 @@ def test_probe_bucketed_cg_forced_fingerprint_collision_floats_and_vmap():
     k0 = jnp.array([[10, 1], [10, 2], [10, 3], [10, 4]], dtype=jnp.uint32)
     # Manually pack all 4 keys into bucket 0 with identical colliding fingerprint 0xCAFEBABE.
     coll_fp = jnp.uint32(0xCAFEBABE)
-    table = table.__class__(
-        seed=table.seed,
-        capacity=table.capacity,
-        _capacity=table._capacity,
-        bucket_size=table.bucket_size,
+    table = replace(
+        table,
         size=jnp.uint32(4),
         table=table.table.at[:4].set(k0),
         bucket_fill_levels=table.bucket_fill_levels.at[0].set(jnp.uint32(4)),
         fingerprints=table.fingerprints.at[:4].set(coll_fp),
-        max_probes=table.max_probes,
-        key_spec=table.key_spec,
-        _requires_x64=table._requires_x64,
     )
     queries = jnp.array([[10, 3], [10, 4], [10, 99], [10, 1]], dtype=jnp.uint32)
     zeros_b = jnp.zeros((4,), dtype=jnp.uint32)
@@ -180,3 +176,93 @@ def test_probe_bucketed_cg_forced_fingerprint_collision_floats_and_vmap():
     )
     _, v_fnd = jax.vmap(lambda t, k: t.lookup_parallel(k, assume_unique=True))(v_tbls, v_keys)
     assert bool(jnp.all(v_fnd))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("bucket_size", [8, 16, 32])
+def test_mosaic_atomic_insert_high_lf_resolve_saturation_and_deterministic_opt_in(
+    bucket_size: int,
+):
+    # Author: tinker495. Verify SM80+ zero-sort atomic insert preserves set semantics across
+    # bucket widths (8/16/32) up to ~90% LF, handles assume_unique=False mixed duplicates,
+    # resolve_parallel + parallel_insert_resolved round-trips, full-table saturation with zero
+    # ghost keys, and deterministic=True bit-exact slot parity against deterministic XLA inserts.
+    _require_mosaic()
+    spec = jax.ShapeDtypeStruct((4,), jnp.uint32)
+    cap = 8_192
+
+    # 1. Incremental high-LF inserts + assume_unique=False with intra-batch & existing duplicates.
+    t_fast = HashTable.build(
+        spec, seed=13, capacity=cap, bucket_size=bucket_size, hash_size_multiplier=1
+    )
+    t_det = HashTable.build(
+        spec,
+        seed=13,
+        capacity=cap,
+        bucket_size=bucket_size,
+        hash_size_multiplier=1,
+        deterministic=True,
+    )
+    all_keys = jax.random.randint(
+        jax.random.PRNGKey(bucket_size + 300), (7_168, 4), 0, 2**30, dtype=jnp.uint32
+    )
+    for start in range(0, 6_144, 2_048):
+        chunk = all_keys[start : start + 2_048]
+        t_fast, ins_f, _, _ = t_fast.parallel_insert(chunk, assume_unique=True)
+        t_det, ins_d, _, _ = t_det.parallel_insert(chunk, assume_unique=True)
+        assert bool(jnp.all(ins_f))
+        assert bool(jnp.all(ins_d))
+
+    # Mix existing keys, new keys, intra-batch duplicates, and masked-out rows.
+    mixed = jnp.concatenate([all_keys[:256], all_keys[6_144:6_656], all_keys[6_144:6_656]], axis=0)
+    mask = jnp.ones((mixed.shape[0],), dtype=jnp.bool_).at[10:20].set(False)
+    t_fast, ins_f, uniq_f, idx_f = t_fast.parallel_insert(mixed, filled=mask, assume_unique=False)
+    t_det, ins_d, uniq_d, idx_d = t_det.parallel_insert(mixed, filled=mask, assume_unique=False)
+    assert np.array_equal(np.asarray(ins_f), np.asarray(ins_d))
+    assert np.array_equal(np.asarray(uniq_f), np.asarray(uniq_d))
+    assert int(t_fast.size) == int(t_det.size)
+
+    # Every inserted key must resolve to its exact stored key in t_fast.
+    q_idx, q_fnd = t_fast.lookup_parallel(all_keys[:6_656], assume_unique=True)
+    assert bool(jnp.all(q_fnd))
+    stored = t_fast.table[q_idx.index]
+    assert np.array_equal(np.asarray(stored), np.asarray(all_keys[:6_656]))
+
+    # 2. resolve_parallel + parallel_insert_resolved contract.
+    tail = all_keys[6_656:]
+    tail_mask = jnp.ones((tail.shape[0],), dtype=jnp.bool_)
+    _, already_fnd, resolved = t_fast.resolve_parallel(tail, tail_mask)
+    assert not bool(jnp.any(already_fnd))
+    t_fast, ins_res, _, res_idx = t_fast.parallel_insert_resolved(tail, resolved, tail_mask)
+    assert bool(jnp.all(ins_res))
+    assert np.array_equal(np.asarray(t_fast.table[res_idx.index]), np.asarray(tail))
+
+    # 3. Full saturation: never write ghost keys or exceed capacity.
+    sat_tbl = HashTable.build(
+        spec, seed=19, capacity=512, bucket_size=bucket_size, hash_size_multiplier=1
+    )
+    sat_keys = jax.random.randint(
+        jax.random.PRNGKey(bucket_size + 700), (1024, 4), 0, 2**30, dtype=jnp.uint32
+    )
+    sat_tbl, sat_ins, _, _ = sat_tbl.parallel_insert(sat_keys, assume_unique=True)
+    assert int(sat_tbl.size) == int(jnp.sum(sat_ins))
+    assert int(sat_tbl.size) <= sat_tbl.capacity
+    _, sat_fnd = sat_tbl.lookup_parallel(sat_keys, assume_unique=True)
+    assert np.array_equal(np.asarray(sat_fnd), np.asarray(sat_ins))
+
+    # 4. deterministic=True produces bit-identical HashIdx across repeated runs.
+    t_det_2 = HashTable.build(
+        spec,
+        seed=13,
+        capacity=cap,
+        bucket_size=bucket_size,
+        hash_size_multiplier=1,
+        deterministic=True,
+    )
+    for start in range(0, 6_144, 2_048):
+        t_det_2, _, _, _ = t_det_2.parallel_insert(
+            all_keys[start : start + 2_048], assume_unique=True
+        )
+    t_det_2, _, _, idx_d2 = t_det_2.parallel_insert(mixed, filled=mask, assume_unique=False)
+    assert np.array_equal(np.asarray(idx_d.index), np.asarray(idx_d2.index))
+    assert np.array_equal(np.asarray(t_det.table), np.asarray(t_det_2.table))
