@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         ResolvedHashSlots as ResolvedHashSlots,
     )
     from .queue.queue import Queue as Queue
+    from .ragged.ragged import RaggedArray as RaggedArray
     from .stack.stack import Stack as Stack
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "HashTableProbe",
     "ResolvedHashSlots",
     "Queue",
+    "RaggedArray",
     "Stack",
     "Xtructurable",
     "base_dataclass",
@@ -54,6 +56,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "HashTableProbe": (".hashtable.types", "HashTableProbe"),
     "ResolvedHashSlots": (".hashtable.types", "ResolvedHashSlots"),
     "Queue": (".queue.queue", "Queue"),
+    "RaggedArray": (".ragged.ragged", "RaggedArray"),
     "Stack": (".stack.stack", "Stack"),
     "Xtructurable": (".core.protocol", "Xtructurable"),
     "base_dataclass": (".core.dataclass", "base_dataclass"),
