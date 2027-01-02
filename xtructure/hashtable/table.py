@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import chex
 import jax
@@ -35,6 +36,9 @@ from .lookup import (
     _resolve_parallel_jit,
 )
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
+
+if TYPE_CHECKING:
+    from .iceberg import IcebergHashTable
 
 
 @partial(jax.jit, static_argnums=(0, 1, 2, 3, 4, 5))
@@ -134,8 +138,21 @@ class HashTable:
         bucket_size: int = 8,
         hash_size_multiplier: int = 2,
         max_probes: int | None = None,
-    ) -> "HashTable":
+    ) -> HashTable | IcebergHashTable:
         """Build a table for an Xtructurable class, ShapeDtypeStruct, or PyTree of both."""
+        if os.environ.get("XTRUCTURE_HT_ARCH", "bucketed") == "iceberg":
+            from .iceberg import IcebergHashTable
+
+            idx_factor = float(os.environ.get("XTRUCTURE_ICEBERG_FACTOR", "1.25"))
+            return IcebergHashTable.build(
+                dataclass,
+                seed,
+                capacity,
+                bucket_size=bucket_size,
+                hash_size_multiplier=hash_size_multiplier,
+                max_probes=max_probes,
+                index_factor=idx_factor,
+            )
         key_spec = parse_item_spec(dataclass, op_name="HashTable.build")
         return _hashtable_build_jit(
             key_spec, seed, capacity, bucket_size, hash_size_multiplier, max_probes

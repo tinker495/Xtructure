@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -189,6 +190,26 @@ def unique_mask(
             val = group_ids.astype(jnp.uint32)
 
     blocks = [batched_leaf_to_uint32_rows(leaf, n) for leaf in jax.tree_util.tree_leaves(val)]
+    if os.environ.get("XTRUCTURE_UNIQUE_MODE", "mosaic") == "mosaic":
+        from .mosaic_unique import can_use_mosaic_unique_mask, mosaic_unique_mask
+
+        if can_use_mosaic_unique_mask(blocks, n, key, return_index, return_inverse, exact=exact):
+
+            def _cuda_unique(blks, k_arg, f_arg):
+                return mosaic_unique_mask(blks, n, k_arg, f_arg)
+
+            def _xla_unique(blks, k_arg, f_arg):
+                p, s = _unique_mask_from_uint32_rows(list(blks), n, k_arg, f_arg, exact)
+                return jnp.zeros(n, dtype=jnp.bool_).at[p].set(s, unique_indices=True)
+
+            return jax.lax.platform_dependent(
+                tuple(blocks),
+                key,
+                filled,
+                cuda=_cuda_unique,
+                default=_xla_unique,
+            )
+
     perm, starts = _unique_mask_from_uint32_rows(blocks, n, key, filled, exact)
     mask = jnp.zeros(n, dtype=jnp.bool_).at[perm].set(starts, unique_indices=True)
     if not return_index and not return_inverse:

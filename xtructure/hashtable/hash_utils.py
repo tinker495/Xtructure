@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import jax
@@ -14,6 +15,7 @@ from ..core.hash import (
     batched_tree_to_uint32_rows,
     hash_fast_uint32ed,
     hash_fast_uint32ed_batched,
+    hash_fast_uint32ed_batched_dual,
     tree_to_uint32,
 )
 from .constants import (
@@ -125,9 +127,36 @@ def _compute_unique_mask_from_uint32eds(
     if uint32eds.ndim == 1:
         uint32eds = uint32eds[:, None]
 
-    # One or two words already form a compact, collision-free sort key.
-    # Padding can retain its own word values because representative election
-    # ignores every unfilled row, including rows with the same key as a live row.
+    word_count = uint32eds.shape[1]
+    if (
+        word_count > 0
+        and 256 <= batch_len <= 524_288
+        and os.environ.get("XTRUCTURE_UNIQUE_MODE", "mosaic") == "mosaic"
+    ):
+        from ..core.mosaic_utils import supports_mosaic_cuda
+        from ..core.xtructure_numpy.dataclass_ops.mosaic_unique import mosaic_unique_mask_with_reps
+
+        if supports_mosaic_cuda():
+
+            def _cuda_dedup(u32, f_m, rh):
+                return mosaic_unique_mask_with_reps((u32,), batch_len, None, f_m, row_hash=rh)
+
+            def _xla_dedup(u32, f_m, rh):
+                return _compute_unique_mask_from_uint32eds_xla(u32, f_m, rh)
+
+            return jax.lax.platform_dependent(
+                uint32eds, filled, row_hash, cuda=_cuda_dedup, default=_xla_dedup
+            )
+
+    return _compute_unique_mask_from_uint32eds_xla(uint32eds, filled, row_hash)
+
+
+def _compute_unique_mask_from_uint32eds_xla(
+    uint32eds: jax.Array,
+    filled: jax.Array,
+    row_hash: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    batch_len = filled.shape[0]
     word_count = uint32eds.shape[1]
     if 1 <= word_count <= 2:
         keys = tuple(uint32eds[:, i] for i in range(word_count))
@@ -236,10 +265,15 @@ def get_new_idx_byterized_batched(
 ) -> HashTableProbe:
     """Encode a validated 1D batch once for both parallel lookup and insertion."""
     uint32ed = batched_tree_to_uint32_rows(inputs)
-    hash_value = hash_fast_uint32ed_batched(uint32ed, seed)
     seed_u32 = jnp.asarray(seed, dtype=jnp.uint32)
     secondary_seed = jnp.bitwise_xor(seed_u32, DOUBLE_HASH_SECONDARY_DELTA)
-    secondary_hash = hash_fast_uint32ed_batched(uint32ed, secondary_seed)  # (n,)
+    if os.environ.get("XTRUCTURE_HT_FUSED_HASH", "1") != "0":
+        hash_value, secondary_hash = hash_fast_uint32ed_batched_dual(
+            uint32ed, seed_u32, secondary_seed
+        )
+    else:
+        hash_value = hash_fast_uint32ed_batched(uint32ed, seed)
+        secondary_hash = hash_fast_uint32ed_batched(uint32ed, secondary_seed)  # (n,)
     idx = _modulus_reduce(hash_value, modulus)  # (n,)
     step = _normalize_probe_step(secondary_hash, modulus)  # (n,)
     length = jnp.uint32(uint32ed.shape[1])  # scalar (per-row lane count)

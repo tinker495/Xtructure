@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -13,7 +14,13 @@ from ..core.dtype_facts import SIZE_DTYPE
 from ..numpy import update_on_condition, where_no_broadcast
 from .constants import SLOT_IDX_DTYPE
 from .hash_utils import _compute_unique_mask_from_uint32eds
-from .lookup import _can_probe_next, _hashtable_lookup_bucket_jit, _resolve_probe, _resolve_slots
+from .lookup import (
+    _can_probe_next,
+    _can_use_fused_bucketed_cg,
+    _hashtable_lookup_bucket_jit,
+    _resolve_probe,
+    _resolve_slots,
+)
 from .types import BucketIdx, HashIdx, HashTableProbe, ResolvedHashSlots
 
 if TYPE_CHECKING:
@@ -44,9 +51,15 @@ def _allocate_initial_bucket_slots(
     sentinel = jnp.uint32(0xFFFFFFFF)
     bucket_keys = jnp.where(updatable, index.index.astype(jnp.uint32), sentinel)
 
-    sorted_buckets, sorted_batch_idx = jax.lax.sort(
-        (bucket_keys, batch_idx), dimension=0, is_stable=True
-    )
+    use_2key = os.environ.get("XTRUCTURE_HT_INSERT_MODE", "mosaic_atomic") == "xla_2key"
+    if use_2key:
+        sorted_buckets, sorted_batch_idx = jax.lax.sort(
+            (bucket_keys, batch_idx), dimension=0, num_keys=2, is_stable=False
+        )
+    else:
+        sorted_buckets, sorted_batch_idx = jax.lax.sort(
+            (bucket_keys, batch_idx), dimension=0, is_stable=True
+        )
     valid_sorted = sorted_buckets != sentinel
     group_starts = jnp.concatenate(
         [jnp.array([True]), sorted_buckets[1:] != sorted_buckets[:-1]], axis=0
@@ -112,7 +125,15 @@ def _allocate_bucket_slots(
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         buckets, slots, pending, assigned, probe_count = carry
         bucket_keys = jnp.where(updatable, buckets, sentinel)
-        sorted_buckets, perm = jax.lax.sort((bucket_keys, batch_idx), dimension=0, is_stable=True)
+        use_2key = os.environ.get("XTRUCTURE_HT_INSERT_MODE", "mosaic_atomic") == "xla_2key"
+        if use_2key:
+            sorted_buckets, perm = jax.lax.sort(
+                (bucket_keys, batch_idx), dimension=0, num_keys=2, is_stable=False
+            )
+        else:
+            sorted_buckets, perm = jax.lax.sort(
+                (bucket_keys, batch_idx), dimension=0, is_stable=True
+            )
         sorted_pending = pending[perm]
         sorted_assigned = assigned[perm]
         valid_sorted = sorted_buckets != sentinel
@@ -189,6 +210,94 @@ def _hashtable_insert_jit(table: HashTable, input: Any) -> tuple[HashTable, jax.
 
 
 def _hashtable_parallel_insert_internal(
+    table: HashTable,
+    inputs: Any,
+    probe_steps: jax.Array,
+    index: BucketIdx,
+    updatable: jax.Array,
+    fingerprints: jax.Array,
+    initial_probes: jax.Array,
+) -> tuple[HashTable, BucketIdx, jax.Array]:
+    updatable = jnp.logical_and(updatable, initial_probes < SIZE_DTYPE(table.max_probes))
+    insert_mode = os.environ.get("XTRUCTURE_HT_INSERT_MODE", "xla")
+    if insert_mode == "mosaic_atomic":
+        from ._mosaic_insert import can_use_mosaic_insert_coupled, insert_bucketed_atomic
+
+        if can_use_mosaic_insert_coupled(table, inputs):
+            cap = int(table._capacity)
+            bsize = int(table.bucket_size)
+            mprobes = int(table.max_probes)
+
+            def _cuda_ins(fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, st_in, qfp_in, pr_in, upd_in):
+                return insert_bucketed_atomic(
+                    fp_tbl,
+                    fill_tbl,
+                    tbl_tree,
+                    inp_tree,
+                    b_in,
+                    st_in,
+                    qfp_in,
+                    pr_in,
+                    upd_in,
+                    capacity=cap,
+                    bucket_size=bsize,
+                    max_probes=mprobes,
+                )
+
+            def _xla_ins(fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, st_in, qfp_in, pr_in, upd_in):
+                tbl_arg = replace(
+                    table,
+                    fingerprints=fp_tbl,
+                    bucket_fill_levels=fill_tbl,
+                    table=tbl_tree,
+                )
+                tbl_out, out_bkt, out_succ = _hashtable_parallel_insert_internal_xla(
+                    tbl_arg,
+                    inp_tree,
+                    st_in,
+                    BucketIdx(index=b_in, slot_index=jnp.zeros_like(b_in, dtype=SLOT_IDX_DTYPE)),
+                    upd_in,
+                    qfp_in,
+                    pr_in,
+                )
+                return (
+                    tbl_out.fingerprints,
+                    tbl_out.bucket_fill_levels,
+                    tbl_out.table,
+                    out_bkt.index,
+                    out_bkt.slot_index,
+                    out_succ,
+                )
+
+            new_fp, new_fill, new_tree, out_b, out_s, successful = jax.lax.platform_dependent(
+                table.fingerprints,
+                table.bucket_fill_levels,
+                table.table,
+                inputs,
+                index.index,
+                probe_steps,
+                fingerprints.astype(jnp.uint32),
+                initial_probes,
+                updatable,
+                cuda=_cuda_ins,
+                default=_xla_ins,
+            )
+            new_size = table.size + jnp.sum(successful, dtype=SIZE_DTYPE)
+            new_table = replace(
+                table,
+                table=new_tree,
+                fingerprints=new_fp,
+                bucket_fill_levels=new_fill,
+                size=new_size,
+            )
+            return new_table, BucketIdx(index=out_b, slot_index=out_s), successful
+
+    return _hashtable_parallel_insert_internal_xla(
+        table, inputs, probe_steps, index, updatable, fingerprints, initial_probes
+    )
+
+
+def _hashtable_parallel_insert_internal_xla(
     table: HashTable,
     inputs: Any,
     probe_steps: jax.Array,
@@ -293,6 +402,74 @@ def _hashtable_parallel_insert_jit(
     assume_unique: bool,
 ) -> tuple[HashTable, jax.Array, jax.Array, HashIdx]:
     def _process_insert(filled_mask: jax.Array):
+        if assume_unique and probe is None and _can_use_fused_bucketed_cg(table, inputs):
+            from ._mosaic_probe import probe_bucketed_fused_cg
+
+            sd, cap, bs, mp = (
+                int(table.seed),
+                int(table._capacity),
+                int(table.bucket_size),
+                int(table.max_probes),
+            )
+
+            def _cuda_fp(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+                return probe_bucketed_fused_cg(
+                    fp_tbl,
+                    fill_tbl,
+                    t_tree,
+                    q_tree,
+                    act_m,
+                    seed=sd,
+                    capacity=cap,
+                    bucket_size=bs,
+                    max_probes=mp,
+                    emit_hash_fields=True,
+                )
+
+            def _xla_fp(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+                t_loc = replace(
+                    table, fingerprints=fp_tbl, bucket_fill_levels=fill_tbl, table=t_tree
+                )
+                sl = _resolve_slots(
+                    t_loc, q_tree, _resolve_probe(t_loc, q_tree), act_m, unique_filled=act_m
+                )
+                return (
+                    sl.bucket.index,
+                    sl.bucket.slot_index,
+                    sl.found,
+                    sl.probes,
+                    sl.initial_bucket,
+                    sl.step,
+                    sl.fingerprint,
+                )
+
+            ob, os_, of, op, _ib, st, fp = jax.lax.platform_dependent(
+                table.fingerprints,
+                table.bucket_fill_levels,
+                table.table,
+                inputs,
+                filled_mask,
+                cuda=_cuda_fp,
+                default=_xla_fp,
+            )
+            updated_table, inserted, present, placed = _commit_resolved_slots(
+                table,
+                inputs,
+                BucketIdx(index=ob, slot_index=os_),
+                of | ~filled_mask,
+                filled_mask,
+                st,
+                fp,
+                op,
+            )
+            flat = placed.index * SIZE_DTYPE(table.bucket_size) + placed.slot_index
+            return (
+                updated_table,
+                inserted,
+                present,
+                HashIdx(index=jnp.where(filled_mask, flat, flat[:1])),
+            )
+
         local_probe = _resolve_probe(table, inputs, probe)
         if assume_unique:
             unique_filled = filled_mask

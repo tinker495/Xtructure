@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -149,6 +151,88 @@ _PROLOGUE_PROBE_ROUNDS = 2
 
 
 def _hashtable_lookup_parallel_internal(
+    table: HashTable,
+    inputs: Any,
+    idxs: BucketIdx,
+    probe_steps: jax.Array,
+    fingerprints: jax.Array,
+    founds: jax.Array,
+    active: jax.Array,
+) -> tuple[BucketIdx, jax.Array, jax.Array]:
+    probe_mode = os.environ.get("XTRUCTURE_HT_PROBE_MODE", "mosaic_cg")
+    if probe_mode in ("mosaic_cg", "mosaic_scalar"):
+        from ._mosaic_probe import (
+            can_use_mosaic_probe,
+            probe_bucketed_cg,
+            probe_bucketed_scalar,
+        )
+
+        if can_use_mosaic_probe(table, inputs):
+            probe_fn = probe_bucketed_cg if probe_mode == "mosaic_cg" else probe_bucketed_scalar
+            cap = int(table._capacity)
+            bsize = int(table.bucket_size)
+            mprobes = int(table.max_probes)
+
+            def _cuda_probe(
+                fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, s_in, st_in, qfp_in, fnd_in, act_in
+            ):
+                return probe_fn(
+                    fp_tbl,
+                    fill_tbl,
+                    tbl_tree,
+                    inp_tree,
+                    b_in,
+                    s_in,
+                    st_in,
+                    qfp_in,
+                    fnd_in,
+                    act_in,
+                    capacity=cap,
+                    bucket_size=bsize,
+                    max_probes=mprobes,
+                )
+
+            def _xla_probe(
+                fp_tbl, fill_tbl, tbl_tree, inp_tree, b_in, s_in, st_in, qfp_in, fnd_in, act_in
+            ):
+                bkt, fnd, prs = _hashtable_lookup_parallel_internal_xla(
+                    replace(
+                        table,
+                        fingerprints=fp_tbl,
+                        bucket_fill_levels=fill_tbl,
+                        table=tbl_tree,
+                    ),
+                    inp_tree,
+                    BucketIdx(index=b_in, slot_index=s_in),
+                    st_in,
+                    qfp_in,
+                    fnd_in,
+                    act_in,
+                )
+                return bkt.index, bkt.slot_index, fnd, prs
+
+            out_b, out_s, out_f, out_p = jax.lax.platform_dependent(
+                table.fingerprints,
+                table.bucket_fill_levels,
+                table.table,
+                inputs,
+                idxs.index,
+                idxs.slot_index,
+                probe_steps,
+                fingerprints,
+                founds,
+                active,
+                cuda=_cuda_probe,
+                default=_xla_probe,
+            )
+            return BucketIdx(index=out_b, slot_index=out_s), out_f, out_p
+
+    return _hashtable_lookup_parallel_internal_xla(
+        table, inputs, idxs, probe_steps, fingerprints, founds, active
+    )
+
+
+def _hashtable_lookup_parallel_internal_xla(
     table: HashTable,
     inputs: Any,
     idxs: BucketIdx,
@@ -321,10 +405,74 @@ def _resolve_slots(
     return ResolvedHashSlots(probe.index, probe.step, probe.fingerprint, bucket, found, probes)
 
 
+def _can_use_fused_bucketed_cg(table: HashTable, inputs: Any) -> bool:
+    if (
+        os.environ.get("XTRUCTURE_HT_PROBE_MODE", "mosaic_cg") != "mosaic_cg"
+        or os.environ.get("XTRUCTURE_HT_FUSED_PROBE", "1") == "0"
+    ):
+        return False
+    if int(table.bucket_size) not in (8, 16, 32):
+        return False
+    from ._mosaic_iceberg import can_use_fused_u32_hash
+    from ._mosaic_probe import can_use_mosaic_probe
+
+    return can_use_mosaic_probe(table, inputs) and can_use_fused_u32_hash(inputs)
+
+
 @jax.jit
 def _resolve_parallel_jit(
     table: HashTable, inputs: Any, filled: jax.Array
 ) -> tuple[HashIdx, jax.Array, ResolvedHashSlots]:
+    if _can_use_fused_bucketed_cg(table, inputs):
+        from ._mosaic_probe import probe_bucketed_fused_cg
+
+        sd, cap, bs, mp = (
+            int(table.seed),
+            int(table._capacity),
+            int(table.bucket_size),
+            int(table.max_probes),
+        )
+
+        def _cuda_res(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+            return probe_bucketed_fused_cg(
+                fp_tbl,
+                fill_tbl,
+                t_tree,
+                q_tree,
+                act_m,
+                seed=sd,
+                capacity=cap,
+                bucket_size=bs,
+                max_probes=mp,
+                emit_hash_fields=True,
+            )
+
+        def _xla_res(fp_tbl, fill_tbl, t_tree, q_tree, act_m):
+            t_loc = replace(table, fingerprints=fp_tbl, bucket_fill_levels=fill_tbl, table=t_tree)
+            sl = _resolve_slots(t_loc, q_tree, _resolve_probe(t_loc, q_tree), act_m)
+            return (
+                sl.bucket.index,
+                sl.bucket.slot_index,
+                sl.found,
+                sl.probes,
+                sl.initial_bucket,
+                sl.step,
+                sl.fingerprint,
+            )
+
+        ob, os_, of, op, ib, st, fp = jax.lax.platform_dependent(
+            table.fingerprints,
+            table.bucket_fill_levels,
+            table.table,
+            inputs,
+            filled,
+            cuda=_cuda_res,
+            default=_xla_res,
+        )
+        slots = ResolvedHashSlots(ib, st, fp, BucketIdx(index=ob, slot_index=os_), of, op)
+        flat = ob * SIZE_DTYPE(table.bucket_size) + os_
+        return HashIdx(index=jnp.where(filled, flat, SIZE_DTYPE(0))), of, slots
+
     slots = _resolve_slots(table, inputs, _resolve_probe(table, inputs), filled)
     flat = slots.bucket.index * SIZE_DTYPE(table.bucket_size) + slots.bucket.slot_index
     return HashIdx(index=jnp.where(filled, flat, SIZE_DTYPE(0))), slots.found, slots
@@ -388,6 +536,62 @@ def _hashtable_lookup_parallel_jit(
     probe: HashTableProbe | None,
     assume_unique: bool,
 ) -> tuple[HashIdx, jax.Array]:
+    if assume_unique and probe is None and _can_use_fused_bucketed_cg(table, inputs):
+        from ._mosaic_probe import probe_bucketed_fused_cg
+
+        batch_shape = (jax.tree.leaves(inputs)[0].shape[0],)
+        sd, cap, bs, mp = (
+            int(table.seed),
+            int(table._capacity),
+            int(table.bucket_size),
+            int(table.max_probes),
+        )
+
+        def _run_fused(f_mask: jax.Array | None) -> tuple[HashIdx, jax.Array]:
+            act = jnp.ones(batch_shape, dtype=jnp.bool_) if f_mask is None else f_mask
+
+            def _cuda_lk(fp_tbl, fill_tbl, t_tree, q_tree, a_m):
+                return probe_bucketed_fused_cg(
+                    fp_tbl,
+                    fill_tbl,
+                    t_tree,
+                    q_tree,
+                    a_m,
+                    seed=sd,
+                    capacity=cap,
+                    bucket_size=bs,
+                    max_probes=mp,
+                    emit_hash_fields=False,
+                )
+
+            def _xla_lk(fp_tbl, fill_tbl, t_tree, q_tree, a_m):
+                t_loc = replace(
+                    table, fingerprints=fp_tbl, bucket_fill_levels=fill_tbl, table=t_tree
+                )
+                hidx, fnd = _lookup_parallel_from_probe(
+                    t_loc, q_tree, _resolve_probe(t_loc, q_tree, None), a_m, assume_unique=True
+                )
+                return hidx.index, fnd
+
+            flat, fnd = jax.lax.platform_dependent(
+                table.fingerprints,
+                table.bucket_fill_levels,
+                table.table,
+                inputs,
+                act,
+                cuda=_cuda_lk,
+                default=_xla_lk,
+            )
+            return HashIdx(index=flat), fnd
+
+        if filled is None:
+            return _run_fused(None)
+        if filled.ndim == 0:
+            return jax.lax.cond(
+                filled, lambda: _run_fused(None), lambda: _empty_lookup_result(batch_shape)
+            )
+        return _run_fused(filled)
+
     return _lookup_parallel_from_probe(
         table, inputs, _resolve_probe(table, inputs, probe), filled, assume_unique=assume_unique
     )

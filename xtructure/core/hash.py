@@ -319,6 +319,34 @@ def hash_fast_uint32ed_batched(rows, seed=jnp.uint32(0)):
     return _avalanche32(combined)
 
 
+@jax.jit
+def hash_fast_uint32ed_batched_dual(
+    rows, seed1=jnp.uint32(0), seed2=jnp.uint32(0x9E3779B1)
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Compute primary and secondary hashes in a single pass over ``(n, k)`` uint32 rows.
+
+    Bit-identical to calling :func:`hash_fast_uint32ed_batched` twice with ``seed1`` and ``seed2``.
+    """
+    rows = jnp.asarray(rows, dtype=jnp.uint32)
+    if rows.ndim == 1:
+        rows = rows[:, None]
+    seed1 = jnp.uint32(seed1)
+    seed2 = jnp.uint32(seed2)
+    n, k = rows.shape
+    if k == 0:
+        s1 = _avalanche32(seed1 ^ jnp.uint32(0x9E3779B1))
+        s2 = _avalanche32(seed2 ^ jnp.uint32(0x9E3779B1))
+        return jnp.full((n,), s1, dtype=jnp.uint32), jnp.full((n,), s2, dtype=jnp.uint32)
+
+    idx = jnp.arange(k, dtype=jnp.uint32)
+    salt = idx * jnp.uint32(0x9E3779B1)
+    salted = rows ^ salt[None, :]
+    k_mix = jnp.uint32(k << 2)
+    c1 = jnp.bitwise_xor.reduce(_avalanche32(salted ^ seed1), axis=1) ^ k_mix ^ seed1
+    c2 = jnp.bitwise_xor.reduce(_avalanche32(salted ^ seed2), axis=1) ^ k_mix ^ seed2
+    return _avalanche32(c1), _avalanche32(c2)
+
+
 # ---------------------------------------------------------------------------
 # Polymorphic per-instance dispatch
 # ---------------------------------------------------------------------------
