@@ -319,8 +319,8 @@ def test_parallel_insert_assume_unique_is_bit_identical():
     samples = samples.at[batch // 2 :].set(samples[: batch // 2])
     filled = jnp.ones((batch,), dtype=jnp.bool_)
 
-    regular: HashTable = HashTable.build(HashValueAB, 13, int(1e5))
-    fast: HashTable = HashTable.build(HashValueAB, 13, int(1e5))
+    regular: HashTable = HashTable.build(HashValueAB, 13, int(1e5), deterministic=True)
+    fast: HashTable = HashTable.build(HashValueAB, 13, int(1e5), deterministic=True)
     probe = get_new_idx_byterized_batched(samples, regular._capacity, regular.seed)
     unique, _ = _compute_unique_mask_from_uint32eds(
         probe.uint32ed,
@@ -403,7 +403,7 @@ def test_lookup_parallel_probe_reuse_and_assume_unique_are_bit_identical():
     samples = samples.at[batch // 2 :].set(samples[: batch // 2])
     filled = jax.random.bernoulli(jax.random.PRNGKey(322), p=0.8, shape=(batch,))
 
-    seed_table: HashTable = HashTable.build(HashValueAB, 17, int(1e4))
+    seed_table: HashTable = HashTable.build(HashValueAB, 17, int(1e4), deterministic=True)
     seed_table, _, _, _ = seed_table.parallel_insert(samples[: batch // 4])
 
     idx_plain, found_plain = seed_table.lookup_parallel(samples, filled)
