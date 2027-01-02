@@ -125,10 +125,36 @@ def _compute_unique_mask_from_uint32eds(
     if uint32eds.ndim == 1:
         uint32eds = uint32eds[:, None]
 
+    word_count = uint32eds.shape[1]
+    if word_count > 0 and 256 <= batch_len <= 524_288:
+        from ..core.mosaic_utils import supports_mosaic_cuda
+        from ..core.xtructure_numpy.dataclass_ops.mosaic_unique import mosaic_unique_mask_with_reps
+
+        if supports_mosaic_cuda():
+
+            def _cuda_dedup(u32, f_m, rh):
+                return mosaic_unique_mask_with_reps((u32,), batch_len, None, f_m, row_hash=rh)
+
+            def _xla_dedup(u32, f_m, rh):
+                return _compute_unique_mask_from_uint32eds_xla(u32, f_m, rh)
+
+            return jax.lax.platform_dependent(
+                uint32eds, filled, row_hash, cuda=_cuda_dedup, default=_xla_dedup
+            )
+
+    return _compute_unique_mask_from_uint32eds_xla(uint32eds, filled, row_hash)
+
+
+def _compute_unique_mask_from_uint32eds_xla(
+    uint32eds: jax.Array,
+    filled: jax.Array,
+    row_hash: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    batch_len = filled.shape[0]
+    word_count = uint32eds.shape[1]
     # One or two words already form a compact, collision-free sort key.
     # Padding can retain its own word values because representative election
     # ignores every unfilled row, including rows with the same key as a live row.
-    word_count = uint32eds.shape[1]
     if 1 <= word_count <= 2:
         keys = tuple(uint32eds[:, i] for i in range(word_count))
         indices = jnp.arange(batch_len, dtype=jnp.int32)
