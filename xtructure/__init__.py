@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from .core.field_descriptors import FieldDescriptor as FieldDescriptor
     from .core.protocol import Xtructurable as Xtructurable
     from .core.structuredtype import StructuredType as StructuredType
+    from .hashtable.iceberg import (
+        IcebergHashTable as IcebergHashTable,
+    )
+    from .hashtable.iceberg import (
+        IcebergResolvedSlots as IcebergResolvedSlots,
+    )
     from .hashtable.table import HashTable as HashTable
     from .hashtable.types import (
         HashIdx as HashIdx,
@@ -32,6 +38,8 @@ __all__ = [
     "BGPQ",
     "BatchDisplayOptions",
     "HashTable",
+    "IcebergHashTable",
+    "IcebergResolvedSlots",
     "HashIdx",
     "HashTableProbe",
     "ResolvedHashSlots",
@@ -50,6 +58,8 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "BGPQ": (".bgpq.bgpq", "BGPQ"),
     "BatchDisplayOptions": (".core.display", "BatchDisplayOptions"),
     "HashTable": (".hashtable.table", "HashTable"),
+    "IcebergHashTable": (".hashtable.iceberg", "IcebergHashTable"),
+    "IcebergResolvedSlots": (".hashtable.iceberg", "IcebergResolvedSlots"),
     "HashIdx": (".hashtable.types", "HashIdx"),
     "HashTableProbe": (".hashtable.types", "HashTableProbe"),
     "ResolvedHashSlots": (".hashtable.types", "ResolvedHashSlots"),
